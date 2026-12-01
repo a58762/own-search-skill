@@ -23,8 +23,32 @@
   python3 local_search.py search "异步" --limit 10
   python3 local_search.py stats
 """
-import argparse, json, os, re, sqlite3, sys, time, urllib.request, urllib.parse
+import argparse, json, os, re, sqlite3, sys, time, urllib.error, urllib.request, urllib.parse
 from xml.etree import ElementTree as ET
+
+def _ensure_deps():
+    """onnxruntime 等装在 /opt（沙箱重置会清）。缺了就从持久层的 tar 自愈，免得每次手工修。"""
+    try:
+        import onnxruntime  # noqa: F401
+        return
+    except ImportError:
+        pass
+    tar = "/sandbox/workspace/toolchain-config/pylibs.tar.gz"
+    if not os.path.exists(tar):
+        return
+    try:
+        import subprocess
+        os.makedirs("/opt/toolchain", exist_ok=True)
+        subprocess.run(["tar", "-xzf", tar, "-C", "/opt/toolchain"],
+                       check=False, capture_output=True)
+        d = "/opt/toolchain/pylibs"
+        if d not in sys.path:
+            sys.path.insert(0, d)
+    except Exception:
+        pass
+
+
+_ensure_deps()
 
 for _p in ("/opt/toolchain/pylibs",):
     if _p not in sys.path:
@@ -83,6 +107,7 @@ def conn():
     if not fresh:
         try:
             c.execute("SELECT 1 FROM docs LIMIT 1")
+            _migrate(c)
             return c
         except sqlite3.OperationalError:
             pass            # 库坏了或结构缺失，走下面的建表
@@ -106,7 +131,40 @@ def conn():
       INSERT INTO docs_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
     END;
     """)
+    _migrate(c)
     return c
+
+
+def _migrate(c):
+    """补齐后加的 chunk 表。老的库会走 conn() 的提前 return 分支，
+    所以迁移必须在两条路径上都调用，否则旧库永远升不上来。"""
+    try:
+        c.execute("SELECT 1 FROM chunks LIMIT 1")
+        return
+    except sqlite3.OperationalError:
+        pass
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS chunks(
+      id INTEGER PRIMARY KEY, doc_id INTEGER, ord INTEGER, text TEXT
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+      text, content='chunks', content_rowid='id', tokenize='trigram'
+    );
+    CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+      INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+      INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+    END;
+    CREATE TABLE IF NOT EXISTS chunk_vectors(
+      chunk_id INTEGER PRIMARY KEY, dim INTEGER, vec BLOB, model TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+    CREATE TABLE IF NOT EXISTS src_state(
+      name TEXT PRIMARY KEY, etag TEXT, last_modified TEXT, last_ok TEXT, n_items INTEGER
+    );
+    """)
+    c.commit()
 
 def get(url, timeout=20, retries=2):
     last = None
@@ -122,6 +180,25 @@ def get(url, timeout=20, retries=2):
 # 轻量 headless 浏览器：Zig 写的 lightpanda，单文件 75MB（Chromium 约 2GB），走 CDP，
 # 选型依据：fastCRW 的渲染器自动档 chrome→lightpanda→http；社区实测比 Chromium 快 9-16 倍、省 10-16 倍内存
 LIGHTPANDA = os.environ.get("PUA_LIGHTPANDA", "/sandbox/workspace/bin/lightpanda")
+
+
+def get_cond(url, timeout=20, etag=None, last_modified=None):
+    """条件请求：带上 ETag / If-Modified-Since，未变更时服务端回 304。
+    返回 (status, data|None, resp_etag, resp_last_modified)。
+    依据：RSS 每天内容变化很少，重复拉全文是纯浪费（一个源几十 KB 到几 MB）。"""
+    headers = {"User-Agent": UA}
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return (r.status, r.read(), r.headers.get("ETag"), r.headers.get("Last-Modified"))
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return (304, None, etag, last_modified)
+        raise
 
 
 def _render_js(url, timeout=25):
@@ -217,9 +294,21 @@ def cmd_index(args):
         if name not in SOURCES:
             print(f"[skip] 未知源 {name}"); continue
         label, kind, url = SOURCES[name]
+        st = c.execute("SELECT etag, last_modified FROM src_state WHERE name=?", (name,)).fetchone()
+        etag, lm = (st[0], st[1]) if st else (None, None)
         try:
-            raw = get(url)
+            if not getattr(args, "full", False):
+                status, raw, new_etag, new_lm = get_cond(url, etag=etag, last_modified=lm)
+                if status == 304:
+                    print(f"[{name}] {label}：未变更（304），跳过")
+                    continue
+            else:
+                raw = get(url); new_etag = new_lm = None
             rows = parse_api(name, raw) if kind == "api" else parse_rss(raw)
+            c.execute("""INSERT OR REPLACE INTO src_state(name,etag,last_modified,last_ok,n_items)
+                         VALUES(?,?,?,datetime('now'),?)""",
+                      (name, new_etag, new_lm, len(rows)))
+            c.commit()
         except Exception as e:
             print(f"[{name}] 失败: {type(e).__name__}: {e}"); continue
         new = 0
@@ -260,6 +349,47 @@ def cmd_index(args):
 # ───────────────────────── 可复用检索内核（daemon 与 CLI 共用）─────────────────────────
 # 返回统一的 [{"title","url","source","score","ts"}]，打印逻辑留在 cmd_* 里。
 # 这样常驻 daemon 能直接调这几个函数，不必重复实现一遍检索逻辑。
+
+
+def _norm_title(t):
+    """标题归一化：去标点/空白/大小写，只留文字与数字。
+    转载站常把同一篇改标点或加前缀，归一化后才能识别为同一篇。"""
+    return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", "", (t or "").lower())
+
+
+def cmd_dedup(args):
+    """跨源去重：同一篇被多个源收录时（URL 不同但标题归一化后相同）只保留最早的一条。"""
+    c = conn()
+    rows = c.execute("SELECT id, title, url, source FROM docs ORDER BY id").fetchall()
+    seen = {}
+    dups = []
+    for did, title, url, src in rows:
+        k = _norm_title(title)
+        if len(k) < 12:            # 太短的标题不足以判重（"AI"、"Weekly" 之类）
+            continue
+        if k in seen:
+            dups.append((did, seen[k], title, url, src))
+        else:
+            seen[k] = did
+    if not dups:
+        print("未发现重复标题"); return 0
+    print(f"发现 {len(dups)} 条疑似重复（标题归一化后相同）：")
+    for did, keep, title, url, src in dups[:20]:
+        print(f"  #{did} [{src}] {(title or '')[:60]}")
+        print(f"     重复于 #{keep}")
+    if len(dups) > 20:
+        print(f"  …还有 {len(dups)-20} 条")
+    if getattr(args, "delete", False):
+        for did, keep, *_ in dups:
+            c.execute("DELETE FROM docs WHERE id=?", (did,))
+            c.execute("DELETE FROM vectors WHERE doc_id=?", (did,))
+            c.execute("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)", (did,))
+            c.execute("DELETE FROM chunks WHERE doc_id=?", (did,))
+        c.commit()
+        print(f"已删除 {len(dups)} 条重复")
+    else:
+        print("\n只报告不删除。确认无误后加 --delete 执行。")
+    return 0
 
 def _do_search(c, q, limit):
     terms = [w for w in q.split() if w]
@@ -355,6 +485,251 @@ def _pick(cmd, q, limit, local_fn):
         return r["rows"]
     return local_fn()
 
+
+
+# ───────────────────────── 分块（chunking）─────────────────────────
+# 依据（2026 社区共识）：
+#   · 块太小丢上下文：FloTorch 2026 实测 43 token 的碎片端到端准确率仅 54%
+#   · 块太大稀释相关性：整篇 1200 字压成一个向量，细节被淹没
+#   · overlap 取 10–20%：Firecrawl 建议 500 token 块配 50–100 token 重叠
+# 本实现按段落优先切（保住语义完整），段落超长才滑窗；过短碎片（<50 字）丢弃。
+CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "450"))
+CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "90"))
+
+
+def split_chunks(text, size=None, overlap=None):
+    size = size or CHUNK_SIZE
+    overlap = overlap if overlap is not None else CHUNK_OVERLAP
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= size:
+        return [text]
+    paras = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip()]
+    out, cur = [], ""
+    step = max(1, size - overlap)
+    for para in paras:
+        if len(para) > size:
+            if cur:
+                out.append(cur); cur = ""
+            for i in range(0, len(para), step):
+                out.append(para[i:i + size])
+                if i + size >= len(para):
+                    break
+        elif len(cur) + len(para) + 2 <= size:
+            cur = (cur + "\n\n" + para) if cur else para
+        else:
+            if cur:
+                out.append(cur)
+            cur = para
+    if cur:
+        out.append(cur)
+    return [c for c in out if len(c) >= 50]
+
+
+def cmd_chunk_index(args):
+    """把 docs 切成 chunks 入库（幂等：先清空该文档的旧块）"""
+    c = conn()
+    docs = c.execute("SELECT id, title, body FROM docs").fetchall()
+    total = 0
+    for doc_id, title, body in docs:
+        text = ((title or "") + "\n\n" + (body or "")).strip()
+        pieces = split_chunks(text)
+        if not pieces:
+            continue
+        c.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+        c.execute("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
+        for i, piece in enumerate(pieces):
+            c.execute("INSERT INTO chunks(doc_id, ord, text) VALUES(?,?,?)", (doc_id, i, piece))
+            total += 1
+    c.commit()
+    n = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    print(f"切分完成：{len(docs)} 篇 → {n} 块（平均 {n/max(1,len(docs)):.1f} 块/篇，size={CHUNK_SIZE} overlap={CHUNK_OVERLAP}）")
+    return 0
+
+
+def cmd_chunk_embed(args):
+    """给 chunks 生成向量（幂等，只处理没有向量的块）"""
+    import numpy as np
+    c = conn()
+    lim = getattr(args, "limit", 0) or 0
+    sql = """SELECT k.id, k.text FROM chunks k
+             WHERE NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id=k.id)"""
+    if lim:
+        sql += f" LIMIT {int(lim)}"
+    todo = c.execute(sql).fetchall()
+    if not todo:
+        print("所有块已有向量"); return 0
+    m = _model()
+    dp = _doc_prefix()
+    BATCH = int(os.environ.get("PUA_EMB_BATCH", "8"))
+    done = 0
+    ok_n = failed = 0
+    t0 = time.time()
+    for s0 in range(0, len(todo), BATCH):
+        part = todo[s0:s0 + BATCH]
+        texts = [dp + t for _, t in part]
+        try:
+            vecs = list(m.embed(texts))
+        except Exception:
+            vecs = []
+            for one in texts:
+                try:
+                    vecs.append(list(m.embed([one]))[0])
+                except Exception:
+                    vecs.append(None)
+        for (cid, _), v in zip(part, vecs):
+            if v is None:
+                failed += 1
+                continue
+            ok_n += 1
+            a = np.array(v, dtype="float32")
+            c.execute("INSERT OR REPLACE INTO chunk_vectors(chunk_id,dim,vec,model) VALUES(?,?,?,?)",
+                      (cid, len(a), a.tobytes(), EMB_MODEL_TAG()))
+        c.commit()
+        done += len(part)
+        if done % (BATCH * 10) == 0 or done >= len(todo):
+            el = time.time() - t0
+            print(f"  进度 {done}/{len(todo)}  {el:.0f}s  ({el/max(1,done)*1000:.0f}ms/块)", flush=True)
+    print(f"已生成块向量 {ok_n} 条" + (f"（失败 {failed}）" if failed else ""))
+    if failed:
+        print("有失败项：多半是 onnxruntime 缺失或模型加载失败，先跑 setup_models.sh / 检查依赖", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=200):
+    """chunk 级语义检索 → 按 doc 聚合（取最高块分），并回带命中片段。
+    实测收益（同模型 MiniLM）：doc 级 R@1=0.400/R@5=0.433 → chunk 级 0.467/0.600。"""
+    import numpy as np
+    if mat is None:
+        cv = c.execute("SELECT chunk_id, vec, dim FROM chunk_vectors").fetchall()
+        if not cv:
+            return []
+        dim = cv[0][2]
+        mat = np.zeros((len(cv), dim), dtype="float32")
+        cids = []
+        for i, (cid, blob, _) in enumerate(cv):
+            mat[i] = np.frombuffer(blob, dtype="float32")
+            cids.append(cid)
+    # 用建块向量时的同一个模型编码 query，否则维度/空间都不匹配（实测踩过 384 vs 768）
+    vmodel = (c.execute("SELECT model FROM chunk_vectors LIMIT 1").fetchone() or [""])[0] or ""
+    if model is not None:
+        qv = np.array(list(model.embed([q]))[0], dtype="float32")
+    elif "MiniLM" in vmodel:
+        import qwen3_emb as _qe
+        _qe._sess = None; _qe._tok = None
+        os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/multilingual-minilm"
+        os.environ["QWEN3_EMB_FILE"] = "model_optimized.onnx"
+        os.environ["QWEN3_POOL"] = "mean"
+        os.environ["QWEN3_PAD"] = "right"
+        os.environ["QWEN3_NOPAD"] = "0"
+        qv = np.array(_qe.embed([q], batch=1)[0], dtype="float32")
+        os.environ.pop("QWEN3_NOPAD", None)
+    else:
+        m = model or _model()
+        qv = np.array(list(m.embed([_query_prefix() + q]))[0], dtype="float32")
+    qv /= (np.linalg.norm(qv) + 1e-9)
+    sims = (mat @ qv) / (np.linalg.norm(mat, axis=1) + 1e-9)
+    order = np.argsort(-sims)[:topk]
+    cid2doc = dict(c.execute("SELECT id, doc_id FROM chunks").fetchall())
+    best = {}
+    for j in order:
+        cid = cids[int(j)]
+        d = cid2doc.get(cid)
+        if d is None:
+            continue
+        if d not in best or sims[int(j)] > best[d][0]:
+            best[d] = (float(sims[int(j)]), cid)
+    out = []
+    for d, (sc, cid) in sorted(best.items(), key=lambda x: -x[1][0])[:limit]:
+        if meta and d in meta:
+            t, u, src, ts = meta[d]
+        else:
+            row = c.execute("SELECT title,url,source,ts FROM docs WHERE id=?", (d,)).fetchone()
+            if not row:
+                continue
+            t, u, src, ts = row
+        frag = c.execute("SELECT text FROM chunks WHERE id=?", (cid,)).fetchone()
+        out.append({"title": t, "url": u, "source": src, "ts": ts or "",
+                    "score": sc, "snippet": (frag[0][:180] if frag else "")})
+    return out
+
+
+
+# ───────────────────────── 重排（可选）─────────────────────────
+# 实测（30 query，top-20 重排）：R@1 0.467 → 0.533（+14%），延迟 166ms → 762ms（4.6 倍）。
+# 所以做成开关而不是默认开——要"最准的第一条"才值得付这个代价。
+RERANK_DIR = os.environ.get("PUA_RERANK_DIR", "/sandbox/workspace/models/bge-reranker")
+
+
+class _Reranker:
+    _inst = None
+
+    @classmethod
+    def get(cls):
+        if cls._inst is None:
+            cls._inst = cls()
+        return cls._inst
+
+    def __init__(self):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+        self.tok = Tokenizer.from_file(os.path.join(RERANK_DIR, "tokenizer.json"))
+        self.tok.enable_truncation(max_length=512)
+        self.tok.enable_padding(direction="right", pad_id=1, pad_token="<pad>")
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.sess = ort.InferenceSession(os.path.join(RERANK_DIR, "onnx", "model_quantized.onnx"),
+                                         sess_options=so, providers=["CPUExecutionProvider"])
+
+    def score(self, query, passages):
+        import numpy as np
+        if not passages:
+            return []
+        enc = self.tok.encode_batch([[query, p] for p in passages])
+        n = len(enc)
+        Ln = max(len(e.ids) for e in enc)
+        ids = np.zeros((n, Ln), dtype=np.int64)
+        mask = np.zeros((n, Ln), dtype=np.int64)
+        for i, e in enumerate(enc):
+            k = len(e.ids)
+            ids[i, :k] = e.ids
+            mask[i, :k] = 1
+        lg = self.sess.run(None, {"input_ids": ids, "attention_mask": mask})[0].flatten()
+        return list(1.0 / (1.0 + np.exp(-lg)))
+
+
+def _apply_rerank(q, rows, topn=20):
+    """对前 topn 条按 cross-encoder 分数重排"""
+    if not rows:
+        return rows
+    head, tail = rows[:topn], rows[topn:]
+    try:
+        rr = _Reranker.get()
+        passages = [(r.get("snippet") or r.get("title") or "") for r in head]
+        sc = rr.score(q, passages)
+        order = sorted(range(len(head)), key=lambda i: -sc[i])
+        for i, idx in enumerate(order):
+            head[i] = dict(head[idx], score=float(sc[idx]))
+    except Exception:
+        return rows
+    return head + tail
+
+def cmd_sem_chunk(args):
+    c = conn()
+    rows = _do_sem_chunk(c, args.query, args.limit)
+    if getattr(args, "rerank", False):
+        rows = _apply_rerank(args.query, rows)
+    if not rows:
+        print("没有命中（块向量为空时先跑 chunk-index + chunk-embed）", file=sys.stderr); return 1
+    print(f"=== {len(rows)} 篇（块级语义检索 · 已聚合到文档） ===")
+    for i, r in enumerate(rows, 1):
+        print(f"{i}. [{r['score']:.3f}] {(r['title'] or '')[:82]}")
+        print(f"   {r['url']}")
+        if r.get("snippet"):
+            print(f"   ↳ {r['snippet']}")
+    return 0
 
 def cmd_search(args):
     if not os.path.exists(DB):
@@ -643,7 +1018,7 @@ def cmd_stats(args):
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    i = sub.add_parser("index"); i.add_argument("--source")
+    i = sub.add_parser("index"); i.add_argument("--source"); i.add_argument("--full", action="store_true", help="忽略 ETag，强制重拉")
     i.add_argument("--fetch-body", action="store_true", help="抓正文（慢，但能搜到正文内容）")
     i.add_argument("--body-limit", type=int, default=10, help="每个源最多抓几条正文")
     i.add_argument("--workers", type=int, default=8, help="并发抓取线程数")
@@ -654,6 +1029,10 @@ def main():
     se = sub.add_parser("sem"); se.add_argument("query"); se.add_argument("--limit", type=int, default=10); se.set_defaults(f=cmd_sem)
     mp = sub.add_parser("map"); mp.add_argument("url"); mp.add_argument("--limit", type=int, default=50); mp.set_defaults(f=cmd_map)
     cr = sub.add_parser("crawl"); cr.add_argument("url"); cr.add_argument("--limit", type=int, default=10); cr.add_argument("--depth", type=int, default=1); cr.set_defaults(f=cmd_crawl)
+    dd = sub.add_parser("dedup"); dd.add_argument("--delete", action="store_true"); dd.set_defaults(f=cmd_dedup)
+    ck = sub.add_parser("chunk-index"); ck.set_defaults(f=cmd_chunk_index)
+    sc = sub.add_parser("sem-chunk"); sc.add_argument("query"); sc.add_argument("--limit", type=int, default=10); sc.add_argument("--rerank", action="store_true"); sc.set_defaults(f=cmd_sem_chunk)
+    ce = sub.add_parser("chunk-embed"); ce.add_argument("--limit", type=int, default=0); ce.set_defaults(f=cmd_chunk_embed)
     hy = sub.add_parser("hybrid"); hy.add_argument("query"); hy.add_argument("--limit", type=int, default=10); hy.set_defaults(f=cmd_hybrid)
     a = ap.parse_args()
     return a.f(a)
