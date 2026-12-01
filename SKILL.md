@@ -24,16 +24,20 @@ bash scripts/setup_models.sh
 python3 scripts/local_search.py index --fetch-body --body-limit 10 --workers 12
 python3 scripts/local_search.py embed
 
-# 2) 三种检索
-python3 scripts/local_search.py search "关键词"      # BM25，词面精确
-python3 scripts/local_search.py sem "自然语言描述"    # 纯语义，跨语言
-python3 scripts/local_search.py hybrid "词"          # BM25 + 向量 RRF，**默认推荐**
+# 2) 先起常驻服务（不启动的话每次查询要 20 秒以上）
+bash scripts/daemon_up.sh
 
-# 3) 整站抓取
+# 3) 三种检索（走 daemon，亚秒级）
+python3 scripts/s.py "关键词"                    # hybrid，默认推荐
+python3 scripts/s.py "自然语言描述" --mode sem    # 纯语义，跨语言
+python3 scripts/s.py "关键词" --mode bm25         # 词面精确
+python3 scripts/local_search.py hybrid "词"       # 等价，但冷启动慢（import 重）
+
+# 4) 整站抓取
 python3 scripts/local_search.py map https://example.com --limit 50
 python3 scripts/local_search.py crawl https://example.com --limit 5 --depth 1
 
-# 4) 定时更新（cron 可直接调用）
+# 5) 定时更新（cron 可直接调用）
 bash scripts/refresh.sh
 ```
 
