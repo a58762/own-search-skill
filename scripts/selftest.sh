@@ -80,6 +80,39 @@ echo "=== 8. CLI 接口 ==="
 t "stats 子命令可用" "python3 '$SELF/scripts/local_search.py' stats"
 t "未知子命令返回非零" "! python3 '$SELF/scripts/local_search.py' nosuchcmd"
 
+echo "=== 9. RSS 解析器兼容三种方言（v1.6）==="
+t "parse_rss 支持 RDF(RSS 1.0) 命名空间" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import parse_rss
+x=b'<rdf:RDF xmlns:rdf=\\\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\\\" xmlns=\\\"http://purl.org/rss/1.0/\\\"><item><title>T</title><link>https://x/1</link><description>D</description></item></rdf:RDF>'
+assert len(parse_rss(x))==1\""
+t "parse_rss 支持 Atom" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import parse_rss
+x=b'<feed xmlns=\\\"http://www.w3.org/2005/Atom\\\"><entry><title>T</title><link href=\\\"https://x/1\\\"/><summary>D</summary></entry></feed>'
+assert len(parse_rss(x))==1\""
+t "parse_rss 支持 RSS 2.0" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import parse_rss
+x=b'<rss><channel><item><title>T</title><link>https://x/1</link><description>D</description></item></channel></rss>'
+assert len(parse_rss(x))==1\""
+
+echo "=== 10. 三级降级取内容（v1.6）==="
+t "get() 有 TLS 指纹兜底" "grep -q 'curl_cffi' '$SELF/scripts/local_search.py'"
+t "get_cond() 同样有三级降级" "grep -A22 'def get_cond' '$SELF/scripts/local_search.py' | grep -q 'impersonate'"
+t "完整浏览器头常量存在" "grep -q 'FULL_HEADERS' '$SELF/scripts/local_search.py'"
+
+echo "=== 11. 围攻不可达的 9 个源（v1.6）==="
+for k in techpoint dailysocial canaltech zdnet_kr bits44 arxiv_lg slashdot vnexpress tweakers; do
+  t "SOURCES 含 $k" "grep -q '\"$k\"' '$SELF/scripts/local_search.py'"
+done
+t "诊断脚本 diagnose_dead_sources.py 存在" "test -f '$SELF/scripts/diagnose_dead_sources.py'"
+t "诊断脚本 deep_diag.py 存在" "test -f '$SELF/scripts/deep_diag.py'"
+t "诊断脚本 alt_domains.py 存在" "test -f '$SELF/scripts/alt_domains.py'"
+t "无重复定义的 cmd_chunk_index" "python3 -c \"
+s=open('$SELF/scripts/local_search.py').read()
+assert s.count('def cmd_chunk_index(')==1\""
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
