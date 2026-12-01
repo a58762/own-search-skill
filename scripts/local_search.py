@@ -1235,7 +1235,7 @@ def cmd_embed(args):
         c.commit()
         done += len(chunk)
         print(f"  进度 {done}/{len(todo)}", flush=True)
-    print(f"已生成向量 {done} 条（模型 {EMB_MODEL}）")
+    print(f"已生成向量 {done} 条（模型 {EMB_MODEL_TAG()}）")
     return 0
 
 def _cosine_top(qvec, rows, limit):
