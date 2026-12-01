@@ -72,15 +72,43 @@ python3 scripts/local_search.py stats
 | 美国 | Ars Technica / Krebs on Security（安全）/ FOSS Force（开源） |
 | 国际 | arXiv cs.CL / cs.CR |
 
-**实测不可达（附原因，避免反复试）**：
-- 尼日利亚 TechCabal / TechPoint（连接失败）、印尼 DailySocial（同）、越南 VietnamNet（同）
-- 巴西 CanalTech、印度 YourStory、韩国 ZDNet（同）
-- 德国 Heise（DNS 污染，老问题）、波兰 niebezpiecznik、捷克 root.cz、荷兰 Tweakers
-- 美国 BleepingComputer / The Hacker News（403 反爬）
-- arXiv cs.LG（该 RSS 端点返回空）
+**"不可达"不是一类问题，是七类（2026-12-02 根因诊断）**
+
+对 20 个失败源做了三层诊断（DoH 解析真实 IP → 完整浏览器头 → TLS/JA3 指纹 → 替代端点），
+结论：它们的失败原因完全不同，而且**只有一个类别是真无解**。上一轮把七类混成一句"不可达"，
+等于放弃了 9 个本可以救回来的源。
+
+| # | 真实原因 | 典型特征 | 无代理可解 | 涉及源 |
+|---|---|---|---|---|
+| A | TCP 层阻断 | DoH 解析出真实 IP，TCP 连接超时 | ❌ 物理无解 | Heise(193.99.144.85)、niebezpiecznik、The Hacker News |
+| B | Cloudflare Turnstile | 返回 "Just a moment..." / "Performing security verification" | ❌ lightpanda 也过不了 | BleepingComputer |
+| C | 站点主动拒绝 | HTTP 451（法务屏蔽） | ❌ 无权访问 | punto-informatico |
+| D | TLS/JA3 指纹被拦 | urllib 403 → `curl_cffi impersonate=chrome` 通过 | ✅ 已解决 | TechPoint、Canaltech、arXiv cs.LG |
+| E | RSS 端点位迁移 | 旧路径 404，新路径可用 | ✅ 已解决 | DailySocial `/feed`、ZDNet KR `/feed`、44bits `/feed.xml`、MikroBitti `/rss.xml`、Tweakers（`feeds.` 子域废→主域） |
+| F | 解析器不兼容 | 返回合法 XML 却解析 0 条 | ✅ 已解决 | Slashdot（RDF/RSS 1.0，item 带默认命名空间） |
+| G | 该语种另有可用源 | 原站被封，同语种他站可达 | ✅ 已解决 | VietnamNet → VnExpress（51 条） |
+
+**救回来的 9 个源**（2026-12-02）：TechPoint 20 / DailySocial 20 / Canaltech 50 / ZDNet KR 30 /
+44bits 30 / arXiv cs.LG 60 / Slashdot 15 / VnExpress 51 / Tweakers 40。
+
+**真无解的 5 个**（不要再反复试）：Heise、niebezpiecznik、The Hacker News（A 类）、
+BleepingComputer（B 类）、punto-informatico（C 类）。
+
+**关键教训：F 类最坑。** Slashdot 的 `<item>` 带默认命名空间 `{http://purl.org/rss/1.0/}item`，
+用 `root.iter("item")` 一条都找不到，会被误判成"源坏了"而永久放弃。
+**判"解析 0 条"时，先怀疑是解析器不认这个方言，而不是源不可用。**
 
 **踩坑：UA 不能自报家门**
 `UA = "pua-pro-skill/1.0 (local index)"` 会让部分站点直接 403（实测 Tech in Asia）。改成真实 Chrome UA 后正常。**爬虫自报身份在某些站会被当成机器人拦掉**。
+
+**踩坑：光换 UA 不够**
+Canaltech 用简单 UA + 完整浏览器头（Accept-Language / Sec-Fetch-*）两级才通；
+TechPoint 和 arXiv cs.LG 必须上 TLS 指纹（curl_cffi）才通。
+所以 `get()` 做成三级降级：简单 UA → 完整头 → TLS 指纹。**注意 `get_cond()` 也必须同步降级**——
+之前只改了 `get()`，导致 TechPoint 单测能通、`index` 阶段却 403，白查了半小时。
+
+**诊断工具**：`scripts/diagnose_dead_sources.py`（五方案并发探测）、
+`scripts/deep_diag.py`（DoH + 五档 impersonate）、`scripts/alt_domains.py`（备用域名/镜像/feedburner）。
 
 ## 正文抓取：解决"搜不到正文里的词"
 
