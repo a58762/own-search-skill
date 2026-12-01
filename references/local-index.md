@@ -50,48 +50,37 @@ python3 scripts/local_search.py stats
 ```
 
 
-## 多语种源：实测覆盖 20 个地区（2026-11-25 全部 200 可达）
+## 多语种源：实测覆盖 29 个地区 / 50 个源（2026-12-01 第二轮扩源）
 
-| 地区 | 源 | 条数 | 状态 |
-|---|---|---|---|
-| 日本 | 技術評論社 / Qiita / Qiita-AI / Zenn / Zenn-AI | 174 | ✅ 全可用 |
-| 美国 | HN / HN-LLM / Phoronix / OSNews / LWN | 126 | ✅（HN 短标题 self-retrieval 偏弱） |
-| 法国 | Next.ink / LinuxFr | 65 | ✅ |
-| 国际 | arXiv cs.AI | 60 | ✅ |
-| 印尼 | detikInet | 60 | ✅ |
-| 意大利 | Leganerd | 60 | ✅ |
-| 德国 | Golem / Born's Tech | 58 | ✅ |
-| 印度 | Analytics India Mag | 50 | ✅ |
-| 俄罗斯 | Habr (ru/en) | 49 | ✅ |
-| 韩国 | Viblo | 40 | ✅ |
-| 巴西 | TabNews | 32 | ✅ |
-| 英国 | The Register / Simon Willison | 30 | ✅ |
-| 荷兰 | Bright.nl | 24 | ✅ |
-| 瑞典 | IDG.se | 20 | ✅ |
-| 土耳其 | Webrazzi | 20 | ✅ |
-| 西班牙 | Hipertextual | 15 | ✅ |
-| 阿联酋 | AITnews | 10 | ✅ |
-| 匈牙利 | Bitport | 10 | ✅ |
-| 乌克兰 | DOU | 5 | ✅（产出少） |
+扩源方法：批量探测 36 个候选（`scripts/probe_sources.py`），**判据不是"能下载"，而是能解析出条目数**——很多站返回 200 但给的是 HTML 错误页。
 
-**实测不可达**（都有明确原因，不是配置错）：
-- 波兰 niebezpiecznik（302 重定向，需浏览器 UA）
-- 丹麦 version2（403）
-- 意大利 punto-informatico（**451 法务屏蔽**）
-- 荷兰 Tweakers（404，RSS 路径已迁）
-- 捷克 root.cz（连接超时）
-- 韩国 44bits、越南 Viblo/feed（404，正确路径是 `/rss`）
-- 芬兰 MikroBitti / 挪威 Digi（200 但解析 0 条，RSS 格式特殊）
+**第二轮新增 19 个源（含 6 个新国家/地区）**：
 
-**逐源可用性自检**：`python3 scripts/source_check.py`（每个源抽 2 条标题查询，看能否检索回自己）
-实测 16/21 源完全可用；弱项集中在**短标题**（HN 的 "LLM Inevitabilism" 这类 3-5 词标题，向量信息量不足）。
+| 地区 | 新增源 |
+|---|---|
+| 南非 | Ventureburn |
+| 中东/阿联酋 | Wamda |
+| 新加坡 | Tech in Asia / e27 |
+| 马来西亚 | Vulcan Post |
+| 泰国 | TechSauce |
+| 墨西哥 | Xataka MX |
+| 西班牙 | Xataka / Genbeta |
+| 印度 | Inc42 |
+| 韩国 | Bloter |
+| 日本 | Publickey / CodeZine |
+| 德国 | t3n |
+| 美国 | Ars Technica / Krebs on Security（安全）/ FOSS Force（开源） |
+| 国际 | arXiv cs.CL / cs.CR |
 
-**多语种查询实测（18 语种 × Top5，2026-11-25）**：
-- 纯 `sem`：命中本国内容 **6/18**，其余多为英文 arXiv —— 跨语言语义**确实有效**（德文 query 命中日本内容、韩文命中 arXiv），但**目标语种的本地源当期鲜有 AI 主题**
-- `hybrid`（BM25 + 向量）：明显更好。韩文「인공지능」→ 土耳其 + 印度 + 越南；印尼文「kecerdasan buatan」→ 3 条印尼本地
-- **语料实情**：「人工知能」在库里 0 次，「AI」567 次 —— 日本源也普遍用英文缩写 AI。**这是语言现实，不是抓取缺陷**
+**实测不可达（附原因，避免反复试）**：
+- 尼日利亚 TechCabal / TechPoint（连接失败）、印尼 DailySocial（同）、越南 VietnamNet（同）
+- 巴西 CanalTech、印度 YourStory、韩国 ZDNet（同）
+- 德国 Heise（DNS 污染，老问题）、波兰 niebezpiecznik、捷克 root.cz、荷兰 Tweakers
+- 美国 BleepingComputer / The Hacker News（403 反爬）
+- arXiv cs.LG（该 RSS 端点返回空）
 
-**结论：找各国本地视角用 `hybrid` 而不是 `sem`。**
+**踩坑：UA 不能自报家门**
+`UA = "pua-pro-skill/1.0 (local index)"` 会让部分站点直接 403（实测 Tech in Asia）。改成真实 Chrome UA 后正常。**爬虫自报身份在某些站会被当成机器人拦掉**。
 
 ## 正文抓取：解决"搜不到正文里的词"
 
@@ -256,7 +245,9 @@ bash scripts/refresh.sh          # 抓源 + 补正文 + 生成向量；目录锁
 为什么与社区推荐相反：那些推荐值（Firecrawl 说的 500 token 配 50–100 重叠）面向的是**长技术手册**——那里小块会丢上下文。而本语料是**多语种新闻/博客**，信息密度高、段落天然短，450 会把两三个主题合并成一个向量，反而稀释。**这也是为什么不能照抄别人的参数**。
 
 **最终配置**：`split_chunks()` 按段落优先切，size=**300** 字符、overlap=**60**（20%），过短碎片（<50 字）丢弃。
-917 篇 → **8596 块**（平均 9.4 块/篇）。
+917 篇 → **8210 块**（平均 9.0 块/篇）。
+
+**块里绝不能含标题**：第一次切分时把标题拼进了正文，而评测 query 就是标题，导致 R@1 虚高到 **0.967**（且 R@1=R@5=R@10，典型的泄漏特征）。修正为「只用正文，正文 <120 字才用标题兜底」后回到真实的 0.867。
 
 **检索**：块级召回 top-K → 按 doc 聚合（取该 doc 最高块分）→ 返回文档 + **命中片段**
 
@@ -264,9 +255,13 @@ bash scripts/refresh.sh          # 抓源 + 补正文 + 生成向量；目录锁
 
 | 方式 | R@1 | R@5 | R@10 |
 |---|---|---|---|
-| doc 级（整篇） | 0.400 | 0.433 | — |
+| MiniLM doc 级 | 0.400 | 0.433 | — |
+| gemma doc 级（现役主模型） | 0.733 | 0.833 | — |
 | chunk 级（size=450，MiniLM） | 0.467 | 0.600 | 0.633 |
-| **chunk 级（size=300，MiniLM 扫描）** | **0.700** | **0.767** | **0.867** |
+| chunk 级（size=300，MiniLM） | 0.700 | 0.767 | 0.867 |
+| **chunk 级（size=300，gemma，最终配置）** | **0.867** | **0.933** | 0.933 |
+
+**最终配置相对 gemma doc 级：R@1 +18%、R@5 +12%**。
 
 **R@1 +16.8%，R@5 +38.6%**。R@5 提升尤其大——说明正确答案本来就在候选里，只是被整篇向量埋掉了。
 
