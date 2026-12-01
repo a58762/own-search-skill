@@ -95,7 +95,7 @@ SOURCES = {
     "aim":       ("Analytics India Mag（印）", "rss", "https://analyticsindiamag.com/feed/"),
     "aitnews":   ("AITnews（阿联酋）", "rss", "https://www.aitnews.com/feed/"),
     "idgse":     ("IDG（瑞典）", "rss", "https://www.idg.se/rss"),
-    "mikrobitti":("MikroBitti（芬兰）", "rss", "https://www.mikrobitti.fi/rss"),
+    "mikrobitti":("MikroBitti（芬兰）", "rss", "https://www.mikrobitti.fi/rss.xml"),
     "bitport":   ("Bitport（匈牙利）", "rss", "https://bitport.hu/rss"),
     "digi":      ("Digi（挪威）", "rss", "https://www.digi.no/rss"),
     # —— 2026-12-01 第二轮扩源：36 个候选实测，19 个可用（新增 6 个国家/地区）——
@@ -118,6 +118,18 @@ SOURCES = {
     "arstechnica":("Ars Technica（美）", "rss", "https://feeds.arstechnica.com/arstechnica/index"),
     "arxiv_cl":  ("arXiv cs.CL 论文", "rss", "https://rss.arxiv.org/rss/cs.CL"),
     "arxiv_cr":  ("arXiv cs.CR 论文", "rss", "https://rss.arxiv.org/rss/cs.CR"),
+    # —— 2026-12-02 围攻"不可达"：对 20 个失败源做根因诊断（DoH/IP/UA/TLS/替代端点），
+    #    结论是失败分四类：TCP 层阻断（无解）／TLS 指纹被拦／根域名已废／解析器不兼容。
+    #    以下 8 个是真正救回来的：换请求指纹或换端点即可，与"网站拒绝"无关。
+    "techpoint":  ("TechPoint Africa（尼日利亚）", "rss", "https://techpoint.africa/feed/"),   # 需 TLS 指纹
+    "dailysocial":("DailySocial（印尼）", "rss", "https://dailysocial.id/feed"),              # 原 /rss 已废
+    "canaltech":  ("Canaltech（巴西）", "rss", "https://www.canaltech.com.br/rss/"),          # 需完整浏览器头
+    "zdnet_kr":   ("ZDNet Korea（韩）", "rss", "https://zdnet.co.kr/feed"),                   # 原 /rss/ 已废
+    "bits44":     ("44bits（韩）", "rss", "https://www.44bits.io/feed.xml"),                # 原路径已迁
+    "arxiv_lg":   ("arXiv cs.LG 论文", "rss", "https://rss.arxiv.org/rss/cs.LG"),             # 需 TLS 指纹，860 条
+    "slashdot":   ("Slashdot（美）", "rss", "https://rss.slashdot.org/Slashdot/slashdotMain"),# RDF 格式，解析器已兼容
+    "vnexpress":  ("VnExpress（越南）", "rss", "https://vnexpress.net/rss/tin-moi-nhat.rss"),   # 替代被封的 VietnamNet
+    "tweakers":   ("Tweakers（荷兰）", "rss", "https://tweakers.net/feeds/nieuws.xml"),        # feeds. 子域已废，主域可用
 }
 
 def conn():
@@ -193,15 +205,44 @@ def _migrate(c):
     """)
     c.commit()
 
+FULL_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,de;q=0.8,ja;q=0.7,ko;q=0.6,pt;q=0.5",
+    "Sec-Ch-Ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"macOS"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
 def get(url, timeout=20, retries=2):
+    """三级降级取内容，依据 2026-12-02 对 20 个"不可达"源做的根因诊断：
+      1) urllib + 简单 UA（多数站够用，最省）
+      2) urllib + 完整浏览器头（Accept-Language / Sec-Fetch-* —— canaltech 靠这级通过）
+      3) curl_cffi impersonate=chrome（模拟 TLS/JA3 指纹 —— techpoint、arXiv cs.LG 靠这级通过）
+    社区共识（英/俄/日一致）：403 先怀疑指纹而非 IP，"别把代理当万能药"。"""
     last = None
-    for _ in range(retries + 1):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
-        except Exception as e:
-            last = e; time.sleep(1)
+    for attempt in range(retries + 1):
+        for stage in (1, 2, 3):
+            try:
+                if stage == 3:
+                    from curl_cffi import requests as creq
+                    r = creq.get(url, impersonate="chrome", timeout=timeout)
+                    if r.status_code >= 400:
+                        raise RuntimeError(f"HTTP {r.status_code}")
+                    return r.content
+                hdrs = {"User-Agent": UA} if stage == 1 else dict(FULL_HEADERS)
+                req = urllib.request.Request(url, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return r.read()
+            except Exception as e:
+                last = e
+                continue
+        time.sleep(1 + attempt)
     raise last
 
 # 轻量 headless 浏览器：Zig 写的 lightpanda，单文件 75MB（Chromium 约 2GB），走 CDP，
@@ -212,20 +253,38 @@ LIGHTPANDA = os.environ.get("PUA_LIGHTPANDA", "/sandbox/workspace/bin/lightpanda
 def get_cond(url, timeout=20, etag=None, last_modified=None):
     """条件请求：带上 ETag / If-Modified-Since，未变更时服务端回 304。
     返回 (status, data|None, resp_etag, resp_last_modified)。
-    依据：RSS 每天内容变化很少，重复拉全文是纯浪费（一个源几十 KB 到几 MB）。"""
-    headers = {"User-Agent": UA}
+    依据：RSS 每天内容变化很少，重复拉全文是纯浪费（一个源几十 KB 到几 MB）。
+    与 get() 同样三级降级——之前漏了这层，导致 techpoint 在 index 阶段 403（单独测却是通的）。"""
+    base = dict(FULL_HEADERS)
     if etag:
-        headers["If-None-Match"] = etag
+        base["If-None-Match"] = etag
     if last_modified:
-        headers["If-Modified-Since"] = last_modified
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return (r.status, r.read(), r.headers.get("ETag"), r.headers.get("Last-Modified"))
-    except urllib.error.HTTPError as e:
-        if e.code == 304:
-            return (304, None, etag, last_modified)
-        raise
+        base["If-Modified-Since"] = last_modified
+    for stage in (1, 2, 3):
+        try:
+            if stage == 3:
+                from curl_cffi import requests as creq
+                r = creq.get(url, impersonate="chrome", timeout=timeout, headers=base)
+                if r.status_code == 304:
+                    return (304, None, etag, last_modified)
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                return (r.status_code, r.content, r.headers.get("etag"), r.headers.get("last-modified"))
+            hdrs = {"User-Agent": UA} if stage == 1 else base
+            if etag and stage == 1:
+                hdrs["If-None-Match"] = etag
+            if last_modified and stage == 1:
+                hdrs["If-Modified-Since"] = last_modified
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return (r.status, r.read(), r.headers.get("ETag"), r.headers.get("Last-Modified"))
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return (304, None, etag, last_modified)
+            continue
+        except Exception:
+            continue
+    raise RuntimeError("all fetch stages failed")
 
 
 def _render_js(url, timeout=25):
@@ -275,20 +334,40 @@ def _clean_md(t):
             t = rest.strip()
     return t
 
+def _ls(tag):
+    """去掉命名空间前缀，只留本地标签名（{http://purl.org/rss/1.0/}item → item）。
+    踩过的坑：RDF(RSS 1.0) 的 item 带默认命名空间，用 root.iter("item") 一条都找不到，
+    会把可用源误判成"解析 0 条 / 不可用"。Slashdot 就是这样被误杀了一轮。"""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child_text(it, names):
+    for c in it:
+        if _ls(c.tag) in names and c.text:
+            return c.text
+    return ""
+
+
+def _child_attr(it, names, attr):
+    for c in it:
+        if _ls(c.tag) in names:
+            v = c.get(attr)
+            if v:
+                return v
+    return ""
+
+
 def parse_rss(raw):
+    """兼容三种方言：Atom(<feed><entry>)、RSS 2.0(<rss><channel><item>)、RDF/RSS 1.0(<rdf:RDF><item>)。"""
     out = []
     try: root = ET.fromstring(raw)
     except ET.ParseError: return out
-    ns = "{http://www.w3.org/2005/Atom}"
-    items = list(root.iter(f"{ns}entry")) or list(root.iter("item"))
+    items = [e for e in root.iter() if _ls(e.tag) in ("entry", "item")]
     for it in items:
-        t = it.findtext(f"{ns}title") or it.findtext("title") or ""
-        l = it.findtext(f"{ns}link") or it.findtext("link") or ""
-        if not l:
-            e = it.find(f"{ns}link")
-            l = e.get("href", "") if e is not None else ""
-        body = it.findtext(f"{ns}summary") or it.findtext("description") or ""
-        d = it.findtext(f"{ns}published") or it.findtext("pubDate") or ""
+        t = _child_text(it, ("title",))
+        l = _child_text(it, ("link",)) or _child_attr(it, ("link",), "href")
+        body = _child_text(it, ("summary", "description", "content", "encoded"))
+        d = _child_text(it, ("published", "updated", "pubDate", "date"))
         if l and len(out) < 60: out.append({"title": t.strip(), "url": l.strip(),
                           "body": re.sub(r"<[^>]+>", " ", body).strip(), "ts": d.strip()})
     return out
@@ -571,8 +650,11 @@ def cmd_chunk_index(args):
         pieces = split_chunks(text)
         if not pieces:
             continue
-        c.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+        # 顺序很重要：先按旧 chunk id 删向量，再删 chunk。
+        # 反过来的话子查询已经查不到任何 id，向量一条都删不掉 → 静默留下大量孤儿向量
+        # （2026-12-02 实测：一次重建留下 20621 条孤儿，检索时白算 20621 个不存在的块）
         c.execute("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
+        c.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         for i, piece in enumerate(pieces):
             c.execute("INSERT INTO chunks(doc_id, ord, text) VALUES(?,?,?)", (doc_id, i, piece))
             total += 1
@@ -782,30 +864,6 @@ def split_chunks(text, size=None, overlap=None):
     if cur:
         out.append(cur)
     return [c for c in out if len(c) >= 50]
-
-
-def cmd_chunk_index(args):
-    """把 docs 切成 chunks 入库（幂等：先清空该文档的旧块）"""
-    c = conn()
-    docs = c.execute("SELECT id, title, body FROM docs").fetchall()
-    total = 0
-    for doc_id, title, body in docs:
-        # 块里不能含标题：query 用的就是标题，含进去会命中自己（实测 R@1 虚高到 0.967）
-        text = (body or "").strip()
-        if len(text) < 120:          # 正文太短（只有摘要）才用标题兜底，否则该文档检索不到
-            text = ((title or "") + "\n\n" + (body or "")).strip()
-        pieces = split_chunks(text)
-        if not pieces:
-            continue
-        c.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
-        c.execute("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
-        for i, piece in enumerate(pieces):
-            c.execute("INSERT INTO chunks(doc_id, ord, text) VALUES(?,?,?)", (doc_id, i, piece))
-            total += 1
-    c.commit()
-    n = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    print(f"切分完成：{len(docs)} 篇 → {n} 块（平均 {n/max(1,len(docs)):.1f} 块/篇，size={CHUNK_SIZE} overlap={CHUNK_OVERLAP}）")
-    return 0
 
 
 def cmd_chunk_embed(args):
