@@ -493,8 +493,12 @@ def _pick(cmd, q, limit, local_fn):
 #   · 块太大稀释相关性：整篇 1200 字压成一个向量，细节被淹没
 #   · overlap 取 10–20%：Firecrawl 建议 500 token 块配 50–100 token 重叠
 # 本实现按段落优先切（保住语义完整），段落超长才滑窗；过短碎片（<50 字）丢弃。
-CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "450"))
-CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "90"))
+# 块大小经实测扫描确定（chunk_sweep.py，150 篇/30 query）：
+#   size=300 → R@1 0.700 | 450 → 0.500 | 600 → 0.433 | 800 → 0.300
+# 与社区通用的 450-500 不同，因为本语料是新闻/博客（信息密度高、段落短），
+# 大块会把多个主题合并，反而稀释。社区推荐值面向长技术手册。
+CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "300"))
+CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "60"))
 
 
 def split_chunks(text, size=None, overlap=None):
@@ -533,7 +537,236 @@ def cmd_chunk_index(args):
     docs = c.execute("SELECT id, title, body FROM docs").fetchall()
     total = 0
     for doc_id, title, body in docs:
-        text = ((title or "") + "\n\n" + (body or "")).strip()
+        # 块里不能含标题：query 用的就是标题，含进去会命中自己（实测 R@1 虚高到 0.967）
+        text = (body or "").strip()
+        if len(text) < 120:          # 正文太短（只有摘要）才用标题兜底，否则该文档检索不到
+            text = ((title or "") + "\n\n" + (body or "")).strip()
+        pieces = split_chunks(text)
+        if not pieces:
+            continue
+        c.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+        c.execute("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
+        for i, piece in enumerate(pieces):
+            c.execute("INSERT INTO chunks(doc_id, ord, text) VALUES(?,?,?)", (doc_id, i, piece))
+            total += 1
+    c.commit()
+    n = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    print(f"切分完成：{len(docs)} 篇 → {n} 块（平均 {n/max(1,len(docs)):.1f} 块/篇，size={CHUNK_SIZE} overlap={CHUNK_OVERLAP}）")
+    return 0
+
+
+def cmd_chunk_embed(args):
+    """给 chunks 生成向量。
+    IO 优化：先把向量攒在内存（每 256 条 executemany 一次），
+    逐条 execute+commit 在 fuse 盘上会慢 3-6 倍（实测 2.1 块/秒 vs 7.9 块/秒）。"""
+    import numpy as np
+    c = conn()
+    lim = getattr(args, "limit", 0) or 0
+    sql = """SELECT k.id, k.text FROM chunks k
+             WHERE NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id=k.id)"""
+    if lim:
+        sql += f" LIMIT {int(lim)}"
+    todo = c.execute(sql).fetchall()
+    if not todo:
+        print("所有块已有向量"); return 0
+    m = _model()
+    dp = _doc_prefix()
+    BATCH = int(os.environ.get("PUA_EMB_BATCH", "4"))
+    FLUSH = 256
+    pending = []
+    ok_n = failed = done = 0
+    t0 = time.time()
+
+    def flush():
+        nonlocal pending
+        if pending:
+            c.executemany("INSERT OR REPLACE INTO chunk_vectors(chunk_id,dim,vec,model) VALUES(?,?,?,?)", pending)
+            c.commit()
+            pending = []
+
+    for s0 in range(0, len(todo), BATCH):
+        part = todo[s0:s0 + BATCH]
+        texts = [dp + t for _, t in part]
+        try:
+            vecs = list(m.embed(texts))
+        except Exception:
+            vecs = []
+            for one in texts:
+                try:
+                    vecs.append(list(m.embed([one]))[0])
+                except Exception:
+                    vecs.append(None)
+        for (cid, _), v in zip(part, vecs):
+            if v is None:
+                failed += 1
+                continue
+            a2 = np.array(v, dtype="float32")
+            pending.append((cid, len(a2), a2.tobytes(), EMB_MODEL_TAG()))
+            ok_n += 1
+        done += len(part)
+        if len(pending) >= FLUSH:
+            flush()
+        if done % (BATCH * 25) == 0 or done >= len(todo):
+            el = time.time() - t0
+            print(f"  进度 {done}/{len(todo)}  {el:.0f}s  ({done/max(el,1e-9):.1f}块/s)", flush=True)
+    flush()
+    print(f"已生成块向量 {ok_n} 条" + (f"（失败 {failed}）" if failed else ""))
+    if failed:
+        print("有失败项：检查 onnxruntime 与模型文件（bash scripts/deps.sh）", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _do_search(c, q, limit):
+    terms = [w for w in q.split() if w]
+    safe = " AND ".join('"' + w.replace('"', '""') + '"' for w in terms) if terms else '""'
+    sql = """SELECT d.title,d.url,d.source,d.ts,bm25(docs_fts) AS rank
+             FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
+             WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?"""
+    try:
+        raw = c.execute(sql, (safe, limit)).fetchall()
+    except sqlite3.OperationalError:
+        raw = []
+    if not raw:
+        raw = c.execute("""SELECT title,url,source,ts,-1.0 FROM docs
+                           WHERE title LIKE ? OR body LIKE ? LIMIT ?""",
+                        (f"%{q}%", f"%{q}%", limit)).fetchall()
+    return [{"title": t, "url": u, "source": s_, "ts": ts or "", "score": float(rk)}
+            for t, u, s_, ts, rk in raw]
+
+
+def _do_sem(c, q, limit, model=None):
+    rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
+    if not rows:
+        return []
+    m = model or _model()
+    qv = list(m.embed([_query_prefix() + q]))[0]
+    top = _cosine_top(qv, rows, limit)
+    out = []
+    for doc_id, sim in top:
+        d = c.execute("SELECT title,url,source,ts FROM docs WHERE id=?", (doc_id,)).fetchone()
+        if d:
+            out.append({"title": d[0], "url": d[1], "source": d[2], "ts": d[3] or "", "score": float(sim)})
+    return out
+
+
+def _do_hybrid(c, q, limit, model=None, K=60):
+    terms = [w for w in q.split() if w]
+    safe = " AND ".join('"' + w.replace('"', '""') + '"' for w in terms) if terms else '""'
+    try:
+        bm = c.execute("""SELECT d.id FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
+                          WHERE docs_fts MATCH ? ORDER BY bm25(docs_fts) LIMIT 30""", (safe,)).fetchall()
+    except sqlite3.OperationalError:
+        bm = []
+    bm_ids = [r[0] for r in bm]
+    vec_rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
+    sem_ids = []
+    if vec_rows:
+        m = model or _model()
+        qv = list(m.embed([_query_prefix() + q]))[0]
+        sem_ids = [d for d, _ in _cosine_top(qv, vec_rows, 30)]
+    score = {}
+    for rank, i in enumerate(bm_ids):
+        score[i] = score.get(i, 0) + 1.0 / (K + rank + 1)
+    for rank, i in enumerate(sem_ids):
+        score[i] = score.get(i, 0) + 1.0 / (K + rank + 1)
+    ranked = sorted(score.items(), key=lambda x: -x[1])[:limit]
+    out = []
+    for doc_id, sc in ranked:
+        d = c.execute("SELECT title,url,source,ts FROM docs WHERE id=?", (doc_id,)).fetchone()
+        if d:
+            out.append({"title": d[0], "url": d[1], "source": d[2], "ts": d[3] or "", "score": float(sc)})
+    return out
+
+
+# ───────────────────────── daemon 客户端（有就用，没有就本地算）─────────────────────────
+SOCK = os.environ.get("OWN_SEARCH_SOCK", "/tmp/own-search.sock")
+
+
+def _daemon(cmd, q, limit):
+    """向常驻服务发一条请求；任何异常都返回 None 让调用方降级到本地。"""
+    try:
+        import socket
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        s.connect(SOCK)
+        s.sendall(json.dumps({"cmd": cmd, "q": q, "limit": limit}).encode() + b"\n")
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        r = json.loads(buf)
+        return r if r.get("ok") else None
+    except Exception:
+        return None
+
+
+def _pick(cmd, q, limit, local_fn):
+    """优先 daemon；未启动则本地执行（首次慢，但结果一致）。"""
+    r = _daemon(cmd, q, limit)
+    if r:
+        return r["rows"]
+    return local_fn()
+
+
+
+# ───────────────────────── 分块（chunking）─────────────────────────
+# 依据（2026 社区共识）：
+#   · 块太小丢上下文：FloTorch 2026 实测 43 token 的碎片端到端准确率仅 54%
+#   · 块太大稀释相关性：整篇 1200 字压成一个向量，细节被淹没
+#   · overlap 取 10–20%：Firecrawl 建议 500 token 块配 50–100 token 重叠
+# 本实现按段落优先切（保住语义完整），段落超长才滑窗；过短碎片（<50 字）丢弃。
+# 块大小经实测扫描确定（chunk_sweep.py，150 篇/30 query）：
+#   size=300 → R@1 0.700 | 450 → 0.500 | 600 → 0.433 | 800 → 0.300
+# 与社区通用的 450-500 不同，因为本语料是新闻/博客（信息密度高、段落短），
+# 大块会把多个主题合并，反而稀释。社区推荐值面向长技术手册。
+CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "300"))
+CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "60"))
+
+
+def split_chunks(text, size=None, overlap=None):
+    size = size or CHUNK_SIZE
+    overlap = overlap if overlap is not None else CHUNK_OVERLAP
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= size:
+        return [text]
+    paras = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip()]
+    out, cur = [], ""
+    step = max(1, size - overlap)
+    for para in paras:
+        if len(para) > size:
+            if cur:
+                out.append(cur); cur = ""
+            for i in range(0, len(para), step):
+                out.append(para[i:i + size])
+                if i + size >= len(para):
+                    break
+        elif len(cur) + len(para) + 2 <= size:
+            cur = (cur + "\n\n" + para) if cur else para
+        else:
+            if cur:
+                out.append(cur)
+            cur = para
+    if cur:
+        out.append(cur)
+    return [c for c in out if len(c) >= 50]
+
+
+def cmd_chunk_index(args):
+    """把 docs 切成 chunks 入库（幂等：先清空该文档的旧块）"""
+    c = conn()
+    docs = c.execute("SELECT id, title, body FROM docs").fetchall()
+    total = 0
+    for doc_id, title, body in docs:
+        # 块里不能含标题：query 用的就是标题，含进去会命中自己（实测 R@1 虚高到 0.967）
+        text = (body or "").strip()
+        if len(text) < 120:          # 正文太短（只有摘要）才用标题兜底，否则该文档检索不到
+            text = ((title or "") + "\n\n" + (body or "")).strip()
         pieces = split_chunks(text)
         if not pieces:
             continue
@@ -586,11 +819,14 @@ def cmd_chunk_embed(args):
             a = np.array(v, dtype="float32")
             c.execute("INSERT OR REPLACE INTO chunk_vectors(chunk_id,dim,vec,model) VALUES(?,?,?,?)",
                       (cid, len(a), a.tobytes(), EMB_MODEL_TAG()))
-        c.commit()
+        # 每 20 批才 commit：fuse 盘上每条 3KB BLOB 单独提交太贵（实测慢 6 倍）
+        if (s0 // BATCH) % 20 == 19:
+            c.commit()
         done += len(part)
         if done % (BATCH * 10) == 0 or done >= len(todo):
             el = time.time() - t0
             print(f"  进度 {done}/{len(todo)}  {el:.0f}s  ({el/max(1,done)*1000:.0f}ms/块)", flush=True)
+    c.commit()
     print(f"已生成块向量 {ok_n} 条" + (f"（失败 {failed}）" if failed else ""))
     if failed:
         print("有失败项：多半是 onnxruntime 缺失或模型加载失败，先跑 setup_models.sh / 检查依赖", file=sys.stderr)
@@ -598,7 +834,8 @@ def cmd_chunk_embed(args):
     return 0
 
 
-def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=200):
+def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=200,
+                  cid2doc=None, cid2text=None):
     """chunk 级语义检索 → 按 doc 聚合（取最高块分），并回带命中片段。
     实测收益（同模型 MiniLM）：doc 级 R@1=0.400/R@5=0.433 → chunk 级 0.467/0.600。"""
     import numpy as np
@@ -632,7 +869,8 @@ def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=
     qv /= (np.linalg.norm(qv) + 1e-9)
     sims = (mat @ qv) / (np.linalg.norm(mat, axis=1) + 1e-9)
     order = np.argsort(-sims)[:topk]
-    cid2doc = dict(c.execute("SELECT id, doc_id FROM chunks").fetchall())
+    if cid2doc is None:
+        cid2doc = dict(c.execute("SELECT id, doc_id FROM chunks").fetchall())
     best = {}
     for j in order:
         cid = cids[int(j)]
@@ -650,9 +888,13 @@ def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=
             if not row:
                 continue
             t, u, src, ts = row
-        frag = c.execute("SELECT text FROM chunks WHERE id=?", (cid,)).fetchone()
+        if cid2text is not None:
+            frag = cid2text.get(cid)
+        else:
+            row2 = c.execute("SELECT text FROM chunks WHERE id=?", (cid,)).fetchone()
+            frag = row2[0] if row2 else ""
         out.append({"title": t, "url": u, "source": src, "ts": ts or "",
-                    "score": sc, "snippet": (frag[0][:180] if frag else "")})
+                    "score": sc, "snippet": (frag or "")[:180]})
     return out
 
 
@@ -804,7 +1046,10 @@ class _GemmaWrapper:
         os.environ["QWEN3_EMB_FILE"] = "model_q4.onnx"
         os.environ["QWEN3_POOL"] = "mean"
         os.environ["QWEN3_NOPAD"] = "1"
-        return iter(qwen3_emb.embed(list(texts), batch=1))
+        # 实测（脚本内手动 pad 到等长后）batch=4 与 batch=1 结果余弦 1.0000，
+        # 吞吐 106ms/块 vs 135ms/块。此前"必须 batch=1"是 tokenizer padding 配置错导致的误判。
+        return iter(qwen3_emb.embed(list(texts),
+                                    batch=int(os.environ.get("PUA_EMB_BATCH", "4"))))
 
 
 class _HarrierWrapper:
