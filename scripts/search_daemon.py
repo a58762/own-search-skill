@@ -37,6 +37,9 @@ class Server:
         self.mat = None      # (N, dim) float32 向量矩阵，常驻内存
         self.ids = []        # 行号 → doc_id
         self.meta = {}       # doc_id → (title, url, source, ts)
+        self.cmat = None     # chunk 向量矩阵
+        self.cids = []
+        self.cmodel = None   # chunk 向量对应的编码器（可能是 MiniLM，与主模型不同）
 
     def warm(self):
         """预热：模型 + DB 连接 + 全部向量一次性载入内存。
@@ -55,6 +58,31 @@ class Server:
         for doc_id, t, u, s_, ts in self.conn.execute(
                 "SELECT id, title, url, source, ts FROM docs").fetchall():
             self.meta[doc_id] = (t, u, s_, ts or "")
+        # chunk 向量也常驻（5892 块 × 384 维 ≈ 9MB，内存完全够）
+        try:
+            cv = self.conn.execute("SELECT chunk_id, vec, dim FROM chunk_vectors").fetchall()
+            if cv:
+                d2 = cv[0][2]
+                self.cmat = np.zeros((len(cv), d2), dtype="float32")
+                self.cids = []
+                for i, (cid, blob, _) in enumerate(cv):
+                    self.cmat[i] = np.frombuffer(blob, dtype="float32")
+                    self.cids.append(cid)
+                print(f"[daemon] chunk vectors: {len(self.cids)}", flush=True)
+                vm = (self.conn.execute("SELECT model FROM chunk_vectors LIMIT 1").fetchone() or [""])[0] or ""
+                if "MiniLM" in vm:
+                    import qwen3_emb as qe
+                    qe._sess = None; qe._tok = None
+                    os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/multilingual-minilm"
+                    os.environ["QWEN3_EMB_FILE"] = "model_optimized.onnx"
+                    os.environ["QWEN3_POOL"] = "mean"
+                    os.environ["QWEN3_PAD"] = "right"
+                    os.environ["QWEN3_NOPAD"] = "0"
+                    _ = qe.embed(["预热"], batch=1)      # 触发加载
+                    self.cmodel = qe
+                    print("[daemon] chunk encoder: MiniLM warmed", flush=True)
+        except Exception as e:
+            print(f"[daemon] chunk warm skipped: {e}", flush=True)
         print(f"[daemon] warmed: {len(self.ids)} vectors, {len(self.meta)} docs", flush=True)
 
     def ensure_model(self):
@@ -102,6 +130,21 @@ class Server:
             return L._do_search(c, q, limit)
         if cmd == "sem":
             return self._sem_rows(q, limit)
+        if cmd in ("sem_chunk", "chunk"):
+            return L._do_sem_chunk(c, q, limit, model=self._chunk_model(),
+                                   mat=self.cmat, cids=self.cids, meta=self.meta)
+
+    def _chunk_model(self):
+        """返回一个只做 query 编码的轻量包装，避免 _do_sem_chunk 内部重复重置 session"""
+        if self.cmodel is None:
+            return None
+        qe = self.cmodel
+
+        class _W:
+            def embed(self, texts, batch_size=None):
+                import numpy as np
+                return iter([np.array(v) for v in qe.embed(list(texts), batch=1)])
+        return _W()
         if cmd == "hybrid":
             import numpy as np
             sem = self._sem_rows(q, 30)
