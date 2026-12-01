@@ -40,6 +40,8 @@ class Server:
         self.cmat = None     # chunk 向量矩阵
         self.cids = []
         self.cmodel = None   # chunk 向量对应的编码器（可能是 MiniLM，与主模型不同）
+        self.cid2doc = {}
+        self.cid2text = {}
 
     def warm(self):
         """预热：模型 + DB 连接 + 全部向量一次性载入内存。
@@ -68,7 +70,11 @@ class Server:
                 for i, (cid, blob, _) in enumerate(cv):
                     self.cmat[i] = np.frombuffer(blob, dtype="float32")
                     self.cids.append(cid)
-                print(f"[daemon] chunk vectors: {len(self.cids)}", flush=True)
+                # cid→doc 与 cid→text 也缓存：每次查询重建这两个映射要查 8596 行，约 500ms
+                self.cid2doc = dict(self.conn.execute("SELECT id, doc_id FROM chunks").fetchall())
+                self.cid2text = dict(self.conn.execute("SELECT id, text FROM chunks").fetchall())
+                print(f"[daemon] chunk vectors: {len(self.cids)} "
+                      f"(cid2doc cached: {len(self.cid2doc)})", flush=True)
                 vm = (self.conn.execute("SELECT model FROM chunk_vectors LIMIT 1").fetchone() or [""])[0] or ""
                 if "MiniLM" in vm:
                     import qwen3_emb as qe
@@ -132,7 +138,12 @@ class Server:
             return self._sem_rows(q, limit)
         if cmd in ("sem_chunk", "chunk"):
             return L._do_sem_chunk(c, q, limit, model=self._chunk_model(),
-                                   mat=self.cmat, cids=self.cids, meta=self.meta)
+                                   mat=self.cmat, cids=self.cids, meta=self.meta,
+                                   cid2doc=self.cid2doc, cid2text=self.cid2text)
+        if cmd == "reload":
+            self.__init__()
+            self.warm()
+            return {"ok": True, "reloaded": True}
 
     def _chunk_model(self):
         """返回一个只做 query 编码的轻量包装，避免 _do_sem_chunk 内部重复重置 session"""
