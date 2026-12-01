@@ -61,7 +61,22 @@ else
   echo "  skip daemon 未启动（bash scripts/daemon_up.sh 可提速 40-65 倍）"
 fi
 
-echo "=== 7. CLI 接口 ==="
+echo "=== 7. 分块与去重（2026-12-01 新增）==="
+for f in scripts/chunk_bench.py scripts/chunk_embed_fast.py; do
+  [ -f "$SELF/$f" ] && ok "存在 $(basename $f)" || bad "缺失 $(basename $f)"
+done
+if [ -f "$DBP" ]; then
+  NCH=$(python3 -c "import sqlite3;print(sqlite3.connect('$DBP').execute('select count(*) from chunks').fetchone()[0])" 2>/dev/null || echo 0)
+  NCV=$(python3 -c "import sqlite3;print(sqlite3.connect('$DBP').execute('select count(*) from chunk_vectors').fetchone()[0])" 2>/dev/null || echo 0)
+  if [ "$NCH" -gt 0 ]; then
+    ok "已分块 $NCH 块 / 已向量化 $NCV"
+  else
+    echo "  skip 未分块（python3 scripts/local_search.py chunk-index）"
+  fi
+fi
+t "dedup 子命令可用" "python3 '$SELF/scripts/local_search.py' dedup"
+
+echo "=== 8. CLI 接口 ==="
 t "stats 子命令可用" "python3 '$SELF/scripts/local_search.py' stats"
 t "未知子命令返回非零" "! python3 '$SELF/scripts/local_search.py' nosuchcmd"
 
