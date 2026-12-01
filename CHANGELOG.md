@@ -2,6 +2,46 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.6（2026-12-02）围攻"不可达"：把 20 个失败源拆成七类，救回 9 个
+
+**上一个版本的最大错误**：把 20 个抓不到的源一律记成"不可达"，写进文档让后人别试。
+实际上它们失败的原因完全不同——**只有 5 个是真无解，9 个是可以用纯技术手段救回来的**。
+
+**诊断方法**（三层递进，全是零代理）
+1. **DoH 解析真实 IP**（阿里 223.5.5.5）—— 判断是 DNS 污染还是 TCP 阻断。能解析出 IP 但连接超时 = TCP 层被墙，物理无解。
+2. **请求指纹三级降级** —— 简单 UA → 完整浏览器头（Accept-Language / Sec-Fetch-*）→ curl_cffi 模拟 Chrome TLS/JA3 指纹。
+3. **替代端点扫描** —— 常见 RSS 路径（/feed、/rss、/atom.xml、/index.xml、/feeds/posts/default…）+ 备用域名 + feedburner。
+
+**七类失败与处置**
+
+| # | 真实原因 | 特征 | 可解 | 源 |
+|---|---|---|---|---|
+| A | TCP 层阻断 | DoH 有 IP，连接超时 | ❌ | Heise、niebezpiecznik、The Hacker News |
+| B | Cloudflare Turnstile | "Just a moment..." | ❌（lightpanda 也过不了） | BleepingComputer |
+| C | 法务屏蔽 | HTTP 451 | ❌ | punto-informatico |
+| D | TLS 指纹被拦 | urllib 403 → curl_cffi 200 | ✅ | TechPoint、Canaltech、arXiv cs.LG |
+| E | RSS 路径迁移 | 旧路径 404 | ✅ | DailySocial、ZDNet KR、44bits、MikroBitti、Tweakers |
+| F | 解析器不兼容 | 合法 XML 但 0 条 | ✅ | Slashdot（RDF/RSS1.0） |
+| G | 同语种他站可达 | 原站全灭 | ✅ | VietnamNet → VnExpress |
+
+**救回 9 个源（新增条目数）**：TechPoint 20 / DailySocial 20 / Canaltech 50 / ZDNet KR 30 /
+44bits 30 / arXiv cs.LG 60 / Slashdot 15 / VnExpress 51 / Tweakers 40
+
+**代码改动**
+- `parse_rss()` 改为按本地标签名匹配（`_ls()`），兼容 Atom / RSS 2.0 / RDF(RSS 1.0) 三种方言 —— **这是最重要的一条**，此前 Slashdot 被误杀
+- `get()` 三级降级取内容
+- `get_cond()` 同步三级降级 —— **之前只改了 `get()`，导致 TechPoint 单测通、index 403**
+- 清理重复定义的 `cmd_chunk_index`（重构遗留，24 行）
+
+**结果**
+| 指标 | v1.5 | v1.6 |
+|---|---|---|
+| 文档 | 2037 | **2644**（+30%） |
+| 源 | 50 | **61** |
+| 有正文 | 1160 (56%) | **2286 (86%)** |
+| 块 | 20621 | **38236** |
+
+
 ## v1.5（2026-12-01）扩源：917 → 2037 篇，20 → 29 个地区
 
 **方法**：`scripts/probe_sources.py` 批量探测 36 个候选，**判据是"能解析出条目数"而不是"能下载"**——很多站返回 200 却给 HTML 错误页。实测 19 个可用。
