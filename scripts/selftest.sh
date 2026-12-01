@@ -51,7 +51,17 @@ else
   echo "  skip 索引未建立（python3 scripts/local_search.py index）"
 fi
 
-echo "=== 6. CLI 接口 ==="
+echo "=== 6. 常驻服务（可选，未启动则跳过）==="
+for f in scripts/search_daemon.py scripts/daemon_up.sh scripts/s.py; do
+  [ -f "$SELF/$f" ] && ok "存在 $(basename $f)" || bad "缺失 $(basename $f)"
+done
+if python3 "$SELF/scripts/s.py" --status >/dev/null 2>&1; then
+  t "s.py 能连通 daemon" "python3 '$SELF/scripts/s.py' --status"
+else
+  echo "  skip daemon 未启动（bash scripts/daemon_up.sh 可提速 40-65 倍）"
+fi
+
+echo "=== 7. CLI 接口 ==="
 t "stats 子命令可用" "python3 '$SELF/scripts/local_search.py' stats"
 t "未知子命令返回非零" "! python3 '$SELF/scripts/local_search.py' nosuchcmd"
 
