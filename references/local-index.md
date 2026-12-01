@@ -228,6 +228,52 @@ bash scripts/refresh.sh          # 抓源 + 补正文 + 生成向量；目录锁
 环境变量：`PUA_BODY_LIMIT`（本次补抓正文条数，默认 10）、`PUA_WORKERS`（并发，默认 12）。
 **注意**：`--fetch-body` 走真实网络，20+ 源全跑完需要数分钟，cron 里建议放后台或直接由 cron 承担。
 
+
+## 性能：为什么必须有常驻服务（2026-12-01）
+
+**优化前的实测延迟**（每次 CLI 调用）：
+
+| 操作 | 耗时 | 拆解 |
+|---|---|---|
+| `search`（BM25） | 1.63 s | python 启动 43ms + import 513ms + **`conn()` 的 `executescript` 1.95s** |
+| `sem` | **22.8 s** | 上面之外，**每次重新加载 197MB 模型**约 8s + 冷启动 IO |
+| `hybrid` | **27.5 s** | = sem + BM25 |
+
+**根因三条，都不是"算法慢"**：
+1. **`conn()` 每次执行 `executescript` 建表** —— 读操作根本不需要 DDL，而 fuse 盘上 DDL 极慢（补丁：已初始化就直接返回，`search` 1.63s → 1.03s）
+2. **每次 CLI 都要重新加载模型** —— 197MB ONNX 加载 5–8 秒
+3. **每次都要从 fuse 盘读 917 条向量 BLOB** —— 约 900ms
+
+**社区方案**（CocoIndex 博客、StackOverflow 一致）：**常驻 daemon 把模型和数据留在内存里**。原话是「daemon 的搜索能在 1 秒内返回，不用 daemon 每次要几秒」。
+
+**本仓库实现**：`scripts/search_daemon.py`（UNIX socket，单线程顺序处理）
+- 启动时 `warm()`：加载模型 + 建立常驻 DB 连接 + **把 917 条向量载入一个 (917, 768) numpy 矩阵**
+- 空闲 1800s 自动退出，不长期占内存
+- socket 放 `/tmp`（沙箱重置会清，daemon 随之重启，可接受）
+
+**优化后实测（三次取中位）**：
+
+| 操作 | 优化前 | 优化后 | 提升 |
+|---|---|---|---|
+| `sem` | 22.8 s | **0.29–0.36 s** | **约 65 倍** |
+| `hybrid` | 27.5 s | **0.62–0.67 s** | 约 43 倍 |
+| `bm25` | 1.63 s | **0.46–0.62 s** | 约 3 倍 |
+
+剩余 ~0.3s 主要是 python 解释器启动（271ms），已接近下限。
+
+**两个客户端，用途不同**：
+- `local_search.py`：建库/抓取/向量化等重活（import 重，513ms 起）
+- `s.py`：日常查询（只 import socket/json/sys，冷启动 ~60ms，**且不 import 重型模块**）
+
+**daemon 未启动时不静默降级**：`s.py` 会直接报错并提示，避免用户以为很快其实在本机算了 20 秒。`local_search.py` 则降级本地执行（建库时需要）。
+
+```bash
+bash scripts/daemon_up.sh          # 启动（幂等，已在跑就只打印状态）
+python3 scripts/s.py "关键词"       # hybrid，~0.6s
+python3 scripts/s.py "描述" --mode sem --limit 5
+python3 scripts/s.py --status
+```
+
 ## 与 Firecrawl 的对比（402 的那个）
 
 | 能力 | Firecrawl | local_search |
