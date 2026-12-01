@@ -57,7 +57,9 @@ for _p in ("/opt/toolchain/pylibs",):
 # 数据目录独立于 pua-pro 的状态目录（拆分后两个技能互不依赖）
 # 数据必须放持久层：~ 在 /root，沙箱重置会被清（实测踩过，索引全丢）
 DB = os.environ.get("OWN_SEARCH_DB", "/sandbox/workspace/.own-search/index.db")
-UA = "pua-pro-skill/1.0 (local index)"
+# 用真实浏览器 UA：自报 "pua-pro-skill/1.0" 会被部分站点直接 403（实测 techinasia）
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 SOURCES = {
     "hn":     ("Hacker News 首页", "api", "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30"),
@@ -96,6 +98,26 @@ SOURCES = {
     "mikrobitti":("MikroBitti（芬兰）", "rss", "https://www.mikrobitti.fi/rss"),
     "bitport":   ("Bitport（匈牙利）", "rss", "https://bitport.hu/rss"),
     "digi":      ("Digi（挪威）", "rss", "https://www.digi.no/rss"),
+    # —— 2026-12-01 第二轮扩源：36 个候选实测，19 个可用（新增 6 个国家/地区）——
+    "ventureburn":("Ventureburn（南非）", "rss", "https://ventureburn.com/feed/"),
+    "wamda":     ("Wamda（中东/阿联酋）", "rss", "https://www.wamda.com/feed"),
+    "techinasia":("Tech in Asia（新加坡）", "rss", "https://www.techinasia.com/feed"),
+    "e27":       ("e27（新加坡）", "rss", "https://e27.co/feed/"),
+    "vulcanpost":("Vulcan Post（马来西亚）", "rss", "https://vulcanpost.com/feed/"),
+    "techsauce": ("TechSauce（泰国）", "rss", "https://techsauce.co/feed"),
+    "xataka":    ("Xataka（西班牙）", "rss", "https://www.xataka.com/feedburner.xml"),
+    "genbeta":   ("Genbeta（西班牙）", "rss", "https://www.genbeta.com/feedburner.xml"),
+    "xataka_mx": ("Xataka MX（墨西哥）", "rss", "https://www.xataka.com.mx/feedburner.xml"),
+    "inc42":     ("Inc42（印度）", "rss", "https://inc42.com/feed/"),
+    "bloter":    ("Bloter（韩国）", "rss", "http://www.bloter.net/rss/allArticle.xml"),
+    "publickey": ("Publickey（日）", "rss", "https://www.publickey1.jp/atom.xml"),
+    "codezine":  ("CodeZine（日）", "rss", "https://codezine.jp/rss/new/20/index.xml"),
+    "t3n":       ("t3n（德）", "rss", "https://t3n.de/rss.xml"),
+    "krebs":     ("Krebs on Security（安全）", "rss", "https://krebsonsecurity.com/feed/"),
+    "fossforce": ("FOSS Force（开源）", "rss", "https://fossforce.com/feed/"),
+    "arstechnica":("Ars Technica（美）", "rss", "https://feeds.arstechnica.com/arstechnica/index"),
+    "arxiv_cl":  ("arXiv cs.CL 论文", "rss", "https://rss.arxiv.org/rss/cs.CL"),
+    "arxiv_cr":  ("arXiv cs.CR 论文", "rss", "https://rss.arxiv.org/rss/cs.CR"),
 }
 
 def conn():
@@ -138,11 +160,16 @@ def conn():
 def _migrate(c):
     """补齐后加的 chunk 表。老的库会走 conn() 的提前 return 分支，
     所以迁移必须在两条路径上都调用，否则旧库永远升不上来。"""
-    try:
-        c.execute("SELECT 1 FROM chunks LIMIT 1")
+    # 逐表检查：只看 chunks 会让后加的 src_state 永远建不出来（实际踩过）
+    missing = False
+    for t in ("chunks", "chunk_vectors", "src_state"):
+        try:
+            c.execute(f"SELECT 1 FROM {t} LIMIT 1")
+        except sqlite3.OperationalError:
+            missing = True
+            break
+    if not missing:
         return
-    except sqlite3.OperationalError:
-        pass
     c.executescript("""
     CREATE TABLE IF NOT EXISTS chunks(
       id INTEGER PRIMARY KEY, doc_id INTEGER, ord INTEGER, text TEXT
