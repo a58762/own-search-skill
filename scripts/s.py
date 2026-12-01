@@ -19,7 +19,7 @@ import socket
 import sys
 
 SOCK = os.environ.get("OWN_SEARCH_SOCK", "/tmp/own-search.sock")
-MODE = {"hybrid": "hybrid", "sem": "sem", "bm25": "search", "search": "search"}
+MODE = {"hybrid": "hybrid", "sem": "sem", "bm25": "search", "search": "search", "chunk": "sem_chunk"}
 
 
 def call(req, timeout=30.0):
@@ -79,6 +79,8 @@ def main():
     for i, x in enumerate(rows, 1):
         print(f"{i}. [{'%.3f' % x['score']}] {(x.get('title') or '')[:86]}")
         print(f"   {x.get('url', '')}")
+        if x.get("snippet"):
+            print(f"   ↳ {x['snippet'][:120]}")
     return 0
 
 
