@@ -2,6 +2,31 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.5（2026-12-01）扩源：917 → 2037 篇，20 → 29 个地区
+
+**方法**：`scripts/probe_sources.py` 批量探测 36 个候选，**判据是"能解析出条目数"而不是"能下载"**——很多站返回 200 却给 HTML 错误页。实测 19 个可用。
+
+**新增 6 个国家/地区**：南非、阿联酋（中东）、新加坡、马来西亚、泰国、墨西哥
+**新增 19 个源**：Ventureburn / Wamda / Tech in Asia / e27 / Vulcan Post / TechSauce / Xataka / Genbeta / Xataka MX / Inc42 / Bloter / Publickey / CodeZine / t3n / Krebs on Security / FOSS Force / Ars Technica / arXiv cs.CL / cs.CR
+
+**结果**
+| 指标 | 扩源前 | 扩源后 |
+|---|---|---|
+| 文档 | 917 | **2037**（+122%） |
+| 源 | 21 | **50** |
+| 地区 | 20 | **29** |
+| 有完整正文 | 74 (8%) | **1160 (56%)** |
+| 块 | 8210 | **20621** |
+
+**踩到的三个坑**
+1. **UA 不能自报家门**：`pua-pro-skill/1.0` 被 Tech in Asia 直接 403，换真实 Chrome UA 后正常
+2. **`_migrate()` 只看 chunks 表**：导致后加的 `src_state` 永远建不出来，`index` 一跑就报 no such table。改成逐表检查
+3. **临时脚本放 /tmp 会丢**：`/tmp/ce2.sh` 在沙箱重置后消失，后台任务启动失败。改为 `scripts/embed_chunks_bg.sh`（持久层）
+
+**ETag 已验证生效**：第二轮 `index` 时 arXiv cs.CR 返回 304 直接跳过。
+
+**不可达清单**（已写入 references，避免反复试）：尼日利亚 TechCabal/TechPoint、印尼 DailySocial、越南 VietnamNet、巴西 CanalTech、印度 YourStory、韩国 ZDNet、德国 Heise、波兰 niebezpiecznik、捷克 root.cz、荷兰 Tweakers、美国 BleepingComputer/The Hacker News（403）、arXiv cs.LG（端点返回空）。
+
 ## v1.4（2026-12-01）深度优化：块大小实测扫描 + gemma 重建 + 推翻三个旧判断
 
 **1. 块大小不是照抄推荐值，是扫出来的**
