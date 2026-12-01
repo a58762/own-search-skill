@@ -1,6 +1,6 @@
 ---
 name: own-search
-description: "自建语料 + 本地索引的检索技能，不依赖任何搜索 API 额度。当需要查技术资料、找各国社区一手内容、抓网页正文、建本地检索库、或遇到 403/402 想绕开付费 API 时使用。含 SQLite FTS5(trigram) 全文检索、多语言向量语义检索（EmbeddingGemma-300m）、RRF 混合检索、Trafilatura 正文抽取、lightpanda JS 渲染、crawl/map 整站抓取、20 个地区语种源。中文触发：自己搜/不依赖API搜/建索引/抓正文/查国外社区/找各国资料/本地检索/离线搜索。"
+description: "自建语料 + 本地索引的检索技能，不依赖任何搜索 API 额度。当需要查技术资料、找各国社区一手内容、抓网页正文、建本地检索库、或遇到 403/402 想绕开付费 API 时使用。含 SQLite FTS5(trigram) 全文检索、多语言向量语义检索（EmbeddingGemma-300m）、RRF 混合检索、Trafilatura 正文抽取、lightpanda JS 渲染、crawl/map 整站抓取、30 个地区语种源、61 个源。中文触发：自己搜/不依赖API搜/建索引/抓正文/查国外社区/找各国资料/本地检索/离线搜索。"
 ---
 
 # own-search —— 不借任何人额度的检索
@@ -53,29 +53,42 @@ bash scripts/refresh.sh
 
 ## 当前能力（实测数字，不是宣传）
 
-**语料**：917 条 / 20 个地区 / 21+ 源
+**语料**：2644 条 / 30 个地区 / 61 个源 / 86% 有完整正文 / 38236 块
 
 | 地区 | 源 |
 |---|---|
-| 日本 | 技術評論社 / Qiita / Zenn（含 AI 专项） |
-| 美国 | HN / Phoronix / OSNews / LWN |
+| 日本 | 技術評論社 / Qiita / Zenn（含 AI 专项）/ Publickey / CodeZine |
+| 美国 | HN / Phoronix / OSNews / LWN / Ars Technica / Krebs on Security / FOSS Force / Slashdot |
 | 法国 | Next.ink / LinuxFr |
-| 德国 | Golem / Born's Tech |
+| 德国 | Golem / Born's Tech / t3n |
 | 俄罗斯 | Habr（ru/en） |
 | 英国 | The Register / Simon Willison |
-| 韩国 | Viblo |
+| 韩国 | Viblo / Bloter / ZDNet KR / 44bits |
 | 意大利 | Leganerd |
-| 印尼 | detikInet |
-| 印度 | Analytics India Mag |
+| 印尼 | detikInet / DailySocial |
+| 印度 | Analytics India Mag / Inc42 |
 | 土耳其 | Webrazzi |
-| 巴西 | TabNews |
-| 荷兰 | Bright.nl |
-| 西班牙 | Hipertextual |
+| 巴西 | TabNews / Canaltech |
+| 荷兰 | Bright.nl / Tweakers |
+| 西班牙 | Hipertextual / Xataka / Genbeta |
 | 瑞典 | IDG |
-| 阿联酋 | AITnews |
+| 阿联酋 | AITnews / Wamda |
 | 匈牙利 | Bitport |
 | 乌克兰 | DOU |
-| 国际 | arXiv cs.AI |
+| 芬兰 | MikroBitti |
+| 挪威 | Digi |
+| 南非 | Ventureburn |
+| 新加坡 | Tech in Asia / e27 |
+| 马来西亚 | Vulcan Post |
+| 泰国 | TechSauce |
+| 墨西哥 | Xataka MX |
+| 尼日利亚 | TechPoint Africa |
+| 越南 | VnExpress |
+| 国际 | arXiv cs.AI / cs.CL / cs.CR / cs.LG |
+
+**真无解（5 个，别再试）**：Heise、niebezpiecznik、The Hacker News（TCP 层阻断）、
+BleepingComputer（Cloudflare Turnstile）、punto-informatico（HTTP 451 法务）。
+诊断方法与七类失败原因见 `references/local-index.md`。
 
 **语义模型选型**（150 条语料 / 30 query / 标题做 query / doc 不含标题）：
 
