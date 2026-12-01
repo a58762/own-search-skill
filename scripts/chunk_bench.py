@@ -21,10 +21,21 @@ TOPK = int(os.environ.get("TOPK", "20"))     # 先召回多少块再聚合
 
 
 def main():
-    os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/multilingual-minilm"
-    os.environ["QWEN3_EMB_FILE"] = "model_optimized.onnx"
-    os.environ["QWEN3_POOL"] = "mean"
-    os.environ["QWEN3_PAD"] = "right"
+    c0 = L.conn()
+    vm = (c0.execute("SELECT model FROM chunk_vectors LIMIT 1").fetchone() or [""])[0] or ""
+    if "Gemma" in vm:
+        os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/embeddinggemma300"
+        os.environ["QWEN3_EMB_FILE"] = "model_q4.onnx"
+        os.environ["QWEN3_POOL"] = "mean"
+        os.environ["QWEN3_NOPAD"] = "1"
+        QP, DP = "task: search result | query: ", ""
+    else:
+        os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/multilingual-minilm"
+        os.environ["QWEN3_EMB_FILE"] = "model_optimized.onnx"
+        os.environ["QWEN3_POOL"] = "mean"
+        os.environ["QWEN3_PAD"] = "right"
+        QP, DP = "", ""
+    print(f"块向量模型: {vm}")
     import qwen3_emb
     qwen3_emb._sess = None
     qwen3_emb._tok = None
@@ -56,7 +67,7 @@ def main():
     for K in (1, 5, 10):
         hit = 0
         for qi, q in enumerate(queries):
-            qv = qwen3_emb.embed([q], batch=1)[0]
+            qv = qwen3_emb.embed([QP + q], batch=1)[0]
             qv = qv / (np.linalg.norm(qv) + 1e-9)
             sims = (M @ qv) / norms
             order = np.argsort(-sims)[:TOPK * 10]
@@ -70,7 +81,7 @@ def main():
                 hit += 1
         results[K] = hit / len(queries)
         print(f"chunk 级 R@{K} = {results[K]:.3f}")
-    print("\n对照（同模型 MiniLM doc 级）: R@1=0.400  R@5=0.433")
+    print("\n对照：MiniLM doc 级 R@1=0.400/R@5=0.433；gemma doc 级 R@1=0.733/R@5=0.833")
     if results.get(1, 0) > 0.4:
         print("→ chunking 有效")
     else:
