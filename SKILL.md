@@ -33,6 +33,12 @@ python3 scripts/s.py "自然语言描述" --mode sem    # 纯语义，跨语言
 python3 scripts/s.py "关键词" --mode bm25         # 词面精确
 python3 scripts/local_search.py hybrid "词"       # 等价，但冷启动慢（import 重）
 
+# 3b) 块级检索（更准：R@1 +16.8%，R@5 +38.6%）
+python3 scripts/local_search.py chunk-index     # 切分（917 篇 → 5892 块）
+python3 scripts/local_search.py chunk-embed     # 向量化
+python3 scripts/local_search.py sem-chunk "描述" --limit 5
+python3 scripts/local_search.py sem-chunk "描述" --rerank   # 再加重排，R@1 再 +14%（延迟 4.6 倍）
+
 # 4) 整站抓取
 python3 scripts/local_search.py map https://example.com --limit 50
 python3 scripts/local_search.py crawl https://example.com --limit 5 --depth 1
@@ -98,6 +104,10 @@ bash scripts/refresh.sh
 | 验证某个源是否真生效 | `python3 scripts/source_check.py`（每源抽 2 条标题查回自己） |
 | 测多语种覆盖 | `python3 scripts/coverage_test.py`（18 语种 × Top5） |
 | 测 MRL 截断损失 | `python3 scripts/mrl_test.py` |
+| 分块 / 块级检索 | `chunk-index` → `chunk-embed` → `sem-chunk`（`references/local-index.md` 有实测数据） |
+| 评估 rerank 是否值得 | `python3 scripts/rerank_bench.py`（同时给 R@1 与延迟） |
+| 清理跨源重复 | `python3 scripts/local_search.py dedup`（默认只报告） |
+| 增量抓取（省流量） | 默认带 ETag；源站不支持时用 `index --full` |
 | 装模型 / 渲染器 | `bash scripts/setup_models.sh`（有 aria2c 用 aria2c，实测 17MB/s） |
 | 下载大文件 | `bash scripts/aria2c -x16 -s16 -k4M <url>`（持久化包装器，沙箱重置后仍可用） |
 | 换机器后 aria2 不可用 | `bash scripts/get_aria2.sh`（从本机 aria2c 生成可移植包） |
