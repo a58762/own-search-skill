@@ -205,6 +205,16 @@ t "safe.sh 有 txwait 模式" "grep -q 'txwait)' '$SELF/scripts/safe.sh'"
 t "bin/py wrapper 存在且可执行" "test -x /sandbox/workspace/bin/py"
 t "wrapper 不依赖 .pth 也能 import" "/sandbox/workspace/bin/py -c 'import onnxruntime'"
 t "tmux 里 wrapper 可用" "bash '$SELF/scripts/_tx_test.sh'"
+# 2026-12-02：结构化 argv 不经过 shell，特殊字符不丢
+t "safe.py 存在" "test -f '$SELF/scripts/safe.py'"
+t "safe.py kill 不自杀" "python3 '$SELF/scripts/safe.py' kill 'zzz_nomatch' 2>&1 | grep -q '已排除自身'"
+t "Python argv 特殊字符不丢" "bash '$SELF/scripts/_argv_test.sh' | grep -q ARGV_OK"
+t "文档记录 structured-argv 结论" "grep -q 'structured-argv' '$SELF/CHANGELOG.md'"
+# tmux 由 apt 装，重置会丢；可移植副本必须常驻
+t "可移植 tmux 存在" "test -x /sandbox/workspace/bin/tmux"
+t "可移植 tmux 远行" "/sandbox/workspace/bin/tmux -V >/dev/null 2>&1"
+t "safe.sh 用 TMUX 变量" "grep -q 'TMUX_BIN' '$SELF/scripts/safe.sh'"
+t "safe.py 用 TMUX 常量" "grep -q 'TMUX = ' '$SELF/scripts/safe.py'"
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
