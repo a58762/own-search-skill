@@ -110,6 +110,19 @@ else
   say "bin:lightpanda" "缺失（可选，只影响 JS 空壳站）"
 fi
 
+# ── 5.5 python wrapper（2026-12-02 加）
+# 为什么：.pth 在 /usr/local 属非持久层，一天丢 5 次；tmux 又不继承环境变量。
+# wrapper 自己设 PYTHONPATH，两个问题一起解决，且不依赖任何环境继承。
+if [ -x "$WS/bin/py" ]; then
+  if "$WS/bin/py" -c "import onnxruntime" 2>/dev/null; then
+    ok "bin:py(wrapper)"
+  else
+    bad "bin:py(wrapper)" "wrapper 也无法导入依赖"
+  fi
+else
+  bad "bin:py(wrapper)" "缺失（tmux 场景会失败）"
+fi
+
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
 if python3 -c "
 import socket
