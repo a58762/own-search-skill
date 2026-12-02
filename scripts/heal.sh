@@ -27,27 +27,39 @@ echo "=== own-search 自愈对账 ==="
 #        trafilatura 全部丢失，连撞三次，每次都手动重装）
 check_py() {
   local mod="$1" pkg="$2"
+  # 关键：先**不带** PYTHONPATH 试一次。
+  # 2026-12-02 实测踩坑：旧版只带 PYTHONPATH 检查，显式路径当然能导入，
+  # 掩盖了 zz_pylibs.pth 丢失的问题——heal 报 []noop]，实际运行时却 ModuleNotFoundError。
+  # 自愈脚本自己自欺，比不修更糟。
+  if python3 -c "import $mod" 2>/dev/null; then
+    ok "py:$mod"; return
+  fi
   if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
-    ok "py:$mod"
+    # 包在，只是 .pth 没了 → 补 .pth
+    local PTH
+    PTH="$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null || echo /usr/local/lib/python3.12/site-packages)/zz_pylibs.pth"
+    echo "$PYLIBS" > "$PTH" 2>/dev/null
+    if python3 -c "import $mod" 2>/dev/null; then
+      need "py:$mod(.pth 补回)"; return
+    fi
+  fi
+  if [ -f "$WS/toolchain-config/pylibs.tar.gz" ]; then
+    mkdir -p /opt/toolchain
+    tar -xzf "$WS/toolchain-config/pylibs.tar.gz" -C /opt/toolchain 2>/dev/null || true
+    local PTH
+    PTH="$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null || echo /usr/local/lib/python3.12/site-packages)/zz_pylibs.pth"
+    echo "$PYLIBS" > "$PTH" 2>/dev/null || true
+  fi
+  if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
+    ok "py:$mod"; return
+  fi
+  PYTHONPATH="$PYLIBS" timeout 240 pip install -q --target="$PYLIBS" \
+    -i https://mirrors.tencent.com/pypi/simple/ --trusted-host mirrors.tencent.com \
+    "$pkg" >/dev/null 2>&1
+  if python3 -c "import $mod" 2>/dev/null || PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
+    need "py:$mod"
   else
-    if [ -f "$WS/toolchain-config/pylibs.tar.gz" ]; then
-      mkdir -p /opt/toolchain
-      tar -xzf "$WS/toolchain-config/pylibs.tar.gz" -C /opt/toolchain 2>/dev/null || true
-      local PTH
-      PTH="$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null || echo /usr/local/lib/python3.12/site-packages)/zz_pylibs.pth"
-      echo "$PYLIBS" > "$PTH" 2>/dev/null || true
-    fi
-    if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
-      ok "py:$mod"; return
-    fi
-    PYTHONPATH="$PYLIBS" timeout 240 pip install -q --target="$PYLIBS" \
-      -i https://mirrors.tencent.com/pypi/simple/ --trusted-host mirrors.tencent.com \
-      "$pkg" >/dev/null 2>&1
-    if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
-      need "py:$mod"
-    else
-      bad "py:$mod" "pip 装不上（网络？）"
-    fi
+    bad "py:$mod" "pip 装不上（网络？）"
   fi
 }
 check_py onnxruntime onnxruntime
