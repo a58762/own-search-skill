@@ -123,6 +123,17 @@ else
   bad "bin:py(wrapper)" "缺失（tmux 场景会失败）"
 fi
 
+# ── 5.6 tmux（2026-12-02 加）
+# 为什么：tmux 由 apt 安装，不在基础镜像；沙箱重置后 /usr/bin/tmux 消失，
+# 实测确认过一次（长任务方案整个失效）。持久副本在 workspace/bin/tmux + tmux-lib。
+if [ -x "$WS/bin/tmux" ] && "$WS/bin/tmux" -V >/dev/null 2>&1; then
+  ok "bin:tmux(可移植)"
+elif command -v tmux >/dev/null 2>&1; then
+  ok "bin:tmux(系统)"
+else
+  bad "bin:tmux" "缺失" "bash $WS/bin/make_tmux_portable.sh（需系统 tmux 先 apt install）"
+fi
+
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
 if python3 -c "
 import socket
