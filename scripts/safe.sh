@@ -56,6 +56,34 @@ case "$MODE" in
     setsid nohup bash "$SCRIPT" > "$LOG" 2>&1 < /dev/null &
     echo "started pid=$! log=$LOG"
     ;;
+  tx)
+    # tmux 后台执行（2026-12-02 实测：主命令 0.015s 返回，比 setsid nohup 更干净）
+    # 为什么更可靠：tmux 有独立 server 进程与会话，子进程不继承调用方的任何 fd，
+    # 因此不存在"父 shell 退出/管道未关导致挂住"的可能；任务结束自动回收 session。
+    # 用法: safe.sh tx <session名> "<命令>" [日志]
+    NAME=${1:?需要 session 名}
+    CMD=${2:?需要命令}
+    LOG=${3:-/dev/shm/tx-$NAME.log}
+    tmux kill-session -t "$NAME" 2>/dev/null || true
+    tmux new-session -d -s "$NAME" "$CMD > $LOG 2>&1; echo '__EXIT__' >> $LOG"
+    echo "tmux session=$NAME log=$LOG"
+    ;;
+  txls)
+    tmux ls 2>&1 | head -20
+    ;;
+  txwait)
+    # 等 tmux 任务结束（检测 __EXIT__ 标记）
+    NAME=${1:?需要 session 名}
+    SEC=${2:-600}
+    LOG=${3:-/dev/shm/tx-$NAME.log}
+    for i in $(seq 1 "$SEC"); do
+      if grep -qa "__EXIT__" "$LOG" 2>/dev/null; then
+        echo "完成（${i}s）"; tail -5 "$LOG" | grep -v __EXIT__; exit 0
+      fi
+      sleep 1
+    done
+    echo "超时 ${SEC}s"; tail -10 "$LOG" 2>/dev/null; exit 1
+    ;;
   wait)
     LOG=${1:?需要日志路径}
     PAT=${2:?需要匹配串}
