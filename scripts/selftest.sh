@@ -197,6 +197,14 @@ t "safe.sh 存在" "test -f '$SELF/scripts/safe.sh'"
 t "safe.sh 语法正确" "bash -n '$SELF/scripts/safe.sh'"
 # 关键：safe.sh kill 必须排除自身与 shell，否则会自杀（本会话踩过）
 t "safe.sh kill 不会自杀" "bash '$SELF/scripts/safe.sh' kill 'zzz_no_such_proc_zzz' 2>&1 | grep -q '已排除自身'"
+# 2026-12-02：长任务的真正解法是 tmux（主命令 0.015s 返回），不是 setsid nohup
+t "tmux 可用" "command -v tmux >/dev/null"
+t "safe.sh 有 tx（tmux）模式" "grep -q 'tx)' '$SELF/scripts/safe.sh'"
+t "safe.sh 有 txwait 模式" "grep -q 'txwait)' '$SELF/scripts/safe.sh'"
+# .pth 在非持久层，一天会丢多次；wrapper 自带 PYTHONPATH 不依赖它
+t "bin/py wrapper 存在且可执行" "test -x /sandbox/workspace/bin/py"
+t "wrapper 不依赖 .pth 也能 import" "/sandbox/workspace/bin/py -c 'import onnxruntime'"
+t "tmux 里 wrapper 可用" "bash '$SELF/scripts/_tx_test.sh'"
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
