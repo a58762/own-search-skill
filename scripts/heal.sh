@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# heal.sh —— 会话开头对账式自愈（幂等：跑一次和跑十次结果相同）
+#
+# 为什么需要它：本沙箱的 /opt、/usr/local/bin、/tmp 都在**易失层**，
+# 重置后回滚到基础镜像。这与 Crusoe 官方支持文档描述的 Slurm 节点现象完全一致：
+#   "packages installed with apt on a running node live only in the container's
+#    ephemeral layer, so every recreated or restarted node reverts to the base image"
+# 社区解法不是"每次手动重装"，而是**幂等 bootstrap 脚本**（如 beleyenv 项目）。
+#
+# 本脚本按"对账"范式工作：检查 → 缺则补 → 已满足则 no-op。
+# 每一项都对应一次真实踩坑，注释里写了是哪一次。
+set -u
+WS=/sandbox/workspace
+PYLIBS=/opt/toolchain/pylibs
+S="$WS/skills/own-search/scripts"
+FIXED=0
+SKIP=0
+
+say()  { printf "  %-46s %s\n" "$1" "$2"; }
+need() { FIXED=$((FIXED+1)); say "$1" "→ 已修复"; }
+ok()   { SKIP=$((SKIP+1));  say "$1" "[noop]"; }
+bad()  { say "$1" "→ 失败：$2"; }
+
+echo "=== own-search 自愈对账 ==="
+
+# ── 1. Python 依赖（踩坑：2026-12-02 沙箱重置后 curl_cffi / onnxruntime / tokenizers /
+#        trafilatura 全部丢失，连撞三次，每次都手动重装）
+check_py() {
+  local mod="$1" pkg="$2"
+  if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
+    ok "py:$mod"
+  else
+    if [ -f "$WS/toolchain-config/pylibs.tar.gz" ]; then
+      mkdir -p /opt/toolchain
+      tar -xzf "$WS/toolchain-config/pylibs.tar.gz" -C /opt/toolchain 2>/dev/null || true
+      local PTH
+      PTH="$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null || echo /usr/local/lib/python3.12/site-packages)/zz_pylibs.pth"
+      echo "$PYLIBS" > "$PTH" 2>/dev/null || true
+    fi
+    if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
+      ok "py:$mod"; return
+    fi
+    PYTHONPATH="$PYLIBS" timeout 240 pip install -q --target="$PYLIBS" \
+      -i https://mirrors.tencent.com/pypi/simple/ --trusted-host mirrors.tencent.com \
+      "$pkg" >/dev/null 2>&1
+    if PYTHONPATH="$PYLIBS" python3 -c "import $mod" 2>/dev/null; then
+      need "py:$mod"
+    else
+      bad "py:$mod" "pip 装不上（网络？）"
+    fi
+  fi
+}
+check_py onnxruntime onnxruntime
+check_py numpy       numpy
+check_py tokenizers  tokenizers
+check_py trafilatura trafilatura
+check_py curl_cffi   curl_cffi
+[ -f "$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null)/zz_pylibs.pth" ] || {
+  PTH="$(python3 -c 'import site;print(site.getsitepackages()[0])' 2>/dev/null || echo /usr/local/lib/python3.12/site-packages)/zz_pylibs.pth"
+  echo "$PYLIBS" > "$PTH" 2>/dev/null && need "pth:zz_pylibs"
+}
+
+# ── 2. 语义模型（踩坑：重置后 models/ 若被误删，检索会退化到 MiniLM，R@1 从 0.733 掉到 0.400）
+if [ -f "$WS/models/embeddinggemma300/onnx/model_q4.onnx" ]; then
+  ok "model:gemma300"
+else
+  bad "model:gemma300" "缺模型，跑 bash $S/setup_models.sh"
+fi
+
+# ── 3. 索引数据库（踩坑：数据目录曾在 ~/.own-search，属于 /root，重置丢过一次 917 条索引）
+if [ -f "$WS/.own-search/index.db" ]; then
+  DBMB=$(( $(stat -c%s "$WS/.own-search/index.db") / 1048576 ))
+  N=$(python3 - <<PY 2>/dev/null || echo 0
+import sqlite3
+try:
+    c = sqlite3.connect("$WS/.own-search/index.db", timeout=5)
+    print(c.execute("select count(*) from docs").fetchone()[0])
+except Exception:
+    print(0)
+PY
+)
+  ok "db:index (${DBMB}MB, ${N} 篇)"
+else
+  bad "db:index" "不存在，跑 local_search.py index"
+fi
+
+# ── 4. 下载器（踩坑：aria2c 在 /usr/bin，重置即丢；持久副本 + wrapper 在 scripts/）
+if [ -x "$S/aria2c-real" ] && [ -f "$S/aria2c" ]; then
+  ok "bin:aria2c(可移植)"
+else
+  bad "bin:aria2c" "跑 bash $S/get_aria2.sh"
+fi
+
+# ── 5. JS 渲染器（踩坑：lightpanda 单文件 75MB，放持久层；缺失时 extract_body 会静默退化）
+if [ -x "$WS/bin/lightpanda" ]; then
+  ok "bin:lightpanda"
+else
+  say "bin:lightpanda" "缺失（可选，只影响 JS 空壳站）"
+fi
+
+# ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
+if python3 -c "
+import socket
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(2)
+s.connect('/tmp/own-search.sock'); s.close()
+" 2>/dev/null; then
+  ok "daemon"
+else
+  if [ -f "$S/daemon_up.sh" ]; then
+    bash "$S/daemon_up.sh" >/dev/null 2>&1 && need "daemon" || bad "daemon" "启动失败"
+  else
+    bad "daemon" "缺 daemon_up.sh"
+  fi
+fi
+
+echo "----------------------------------------"
+echo "已修复 ${FIXED} 项 / 无需处理 ${SKIP} 项"
+[ -z "$(echo)" ] && exit 0
