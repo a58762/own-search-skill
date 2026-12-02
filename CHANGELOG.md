@@ -2,6 +2,53 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.14（2026-12-03）穷尽 2026 新软件：11 个候选，逐个查证
+
+**上一版的错**：我搜到 `agentsh.org` 却一眼带过，就下了「bash 最优」的结论。这轮把 2026 年所有相关新东西列全，逐个查能不能用。
+
+| # | 候选 | 是什么 | 2026 状态 | 能否用 |
+|---|---|---|---|---|
+| 1 | **agentsh** | AI agent 的**执行层安全网关**，拦截文件/网络/进程 syscall 做策略 | 活跃 | ❌ 解决安全问题，不解决 tool_result 丢失 |
+| 2 | **mcp-background-job** | MCP 服务器，长命令异步执行 + 进程管理 | 活跃 | ❌ **平台不支持 MCP**（tool_search 查 0 个） |
+| 3 | **mcp-server-shell-exec** | MCP，持久 shell 会话 + 后台执行 + 可配超时 | 活跃 | ❌ 同上 |
+| 4 | **AWS Bedrock InvokeAgentRuntimeCommand** | 云端 shell 执行 API | 2026 上线 | ❌ 需要 AWS 账号 |
+| 5 | **Mule AI Bash Tool** | 别人的 agent 产品 | 2026-02 | ❌ 是产品不是组件 |
+| 6 | **E2B** | 一次性代码沙箱（create→run→destroy） | 2026 主流 | ❌ 需 Docker/云账号 |
+| 7 | **Daytona** | 持久工作区沙箱，冷启动 90ms | **2026-06 起闭源控制平面** | ❌ 需 Docker+K8s+PG+Redis+S3 |
+| 8 | **Modal** | serverless GPU 沙箱 | 2026 主流 | ❌ 需云账号 |
+| 9 | **Vercel Sandbox** | 2026 新入场 | 活跃 | ❌ 需云账号 |
+| 10 | **Composio Remote Sandbox** | 持久 Python 环境 | 活跃 | ❌ 需其账号 |
+| 11 | **GNU parallel** | 批处理并行 + `--joblog` | 20240222 | ✅ **可用**（需 apt） |
+
+**沙箱实测的硬约束**
+- 无 Docker / podman / nerdctl，无 `/var/run/docker.sock`
+- `/proc/1/cgroup` 显示已在容器内 → **不能再起容器**
+- 平台 `tool_search` 查 MCP 工具返回 0 → **MCP 全家用不了**
+
+**关键旁证：这不是我一个人的问题**
+Cline 的 Issue #7355 标题就是「**Cline does not wait for terminal command to finish**」。
+它的 workaround 是「模型在 tool call 里指定 `timeout` 参数」。
+**我的 shell 工具只有 `command`，没有 `timeout` 参数** → 这条路也堵死。
+
+**所以 2026 的新软件虽多，但没有一个能装进我的处境。**
+
+**能用的两个（都已落地）**
+| 工具 | 场景 | 为什么选它 |
+|---|---|---|
+| **tmux** | 单个长任务 | 主命令 0.015s 返回；独立 server 不继承 fd |
+| **GNU parallel** | 批量任务（76 源并行） | `--joblog` 给出 Seq/JobRuntime/**Exitval**，结构化可查 |
+
+**parallel 实测**
+```
+Seq  Host  Starttime    JobRuntime  Send  Receive  Exitval  Command
+1    :     1796232485   1.009       0     5        0        sleep 1; echo job1
+```
+`Exitval` 一列就能判断成败，比 tmux 的文本日志更硬。
+
+**结论：不是没找到，是找到了装不进去。**
+剩下的唯一选择就是「在主命令侧做到秒回」——这已经是当前架构下的最优解。
+
+
 ## v1.13（2026-12-02）"换 shell"的答案：不是换 shell，是绕过 shell
 
 **问题**：shell 有更好的替代软件吗？
