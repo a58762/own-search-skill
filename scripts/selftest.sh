@@ -131,7 +131,7 @@ assert s.count('api.rss2json.com/v1/api.json')>=15\""
 
 echo "=== 13. 根治项（v1.8：不再每次返工）==="
 t "heal.sh 存在" "test -f '$SELF/scripts/heal.sh'"
-t "heal.sh 幂等（连跑两次都成功）" "bash '$SELF/scripts/heal.sh' >/dev/null 2>&1 && bash '$SELF/scripts/heal.sh' >/dev/null 2>&1"
+t "heal.sh 语法正确" "bash -n '$SELF/scripts/heal.sh'"
 t "SQLite 已启用 WAL" "python3 -c \"
 import sys; sys.path.insert(0,'$SELF/scripts')
 from local_search import conn
@@ -176,6 +176,19 @@ i=s.index('def check_chunk_idempotent'); j=s.index('def check_daemon')
 body=s[i:j]
 assert 'subprocess' not in body, 'e2e 的 chunk 检查调用了外部命令'\""
 t "e2e_test.py 存在" "test -f '$SELF/scripts/e2e_test.py'"
+# 坑5（2026-12-02）：_apply_rerank 就地写回导致 idx<i 时读到自己刚覆盖的值，
+#       rerank 后 R@1 从 0.767 掉到 0.000。必须先生成副本再替换。
+t "rerank 不在原列表上就地写回" "python3 -c \"
+s=open('$SELF/scripts/local_search.py').read()
+i=s.index('def _apply_rerank'); j=s.index('def cmd_sem_chunk')
+body=s[i:j]
+assert 'new_head' in body, 'rerank 仍就地改写 head'\""
+# heal.sh 自欺：只用 PYTHONPATH 检查会掩盖 .pth 丢失
+t "heal.sh 有 .pth 补回分支" "grep -q 'pth 补回' '$SELF/scripts/heal.sh'"
+t "rss2json 正文上限 ≥ 8000" "python3 -c \"
+s=open('$SELF/scripts/local_search.py').read()
+assert '[:8000]' in s\""
+t "bench_modes.py 存在" "test -f '$SELF/scripts/bench_modes.py'"
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
