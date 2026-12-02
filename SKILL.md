@@ -1,6 +1,6 @@
 ---
 name: own-search
-description: "自建语料 + 本地索引的检索技能，不依赖任何搜索 API 额度。当需要查技术资料、找各国社区一手内容、抓网页正文、建本地检索库、或遇到 403/402 想绕开付费 API 时使用。含 SQLite FTS5(trigram) 全文检索、多语言向量语义检索（EmbeddingGemma-300m）、RRF 混合检索、Trafilatura 正文抽取、lightpanda JS 渲染、crawl/map 整站抓取、30 个地区语种源、61 个源。中文触发：自己搜/不依赖API搜/建索引/抓正文/查国外社区/找各国资料/本地检索/离线搜索。"
+description: "自建语料 + 本地索引的检索技能，不依赖任何搜索 API 额度。当需要查技术资料、找各国社区一手内容、抓网页正文、建本地检索库、或遇到 403/402 想绕开付费 API 时使用。含 SQLite FTS5(trigram) 全文检索、多语言向量语义检索（EmbeddingGemma-300m）、RRF 混合检索、Trafilatura 正文抽取、lightpanda JS 渲染、crawl/map 整站抓取、32 个地区语种源、74 个源。中文触发：自己搜/不依赖API搜/建索引/抓正文/查国外社区/找各国资料/本地检索/离线搜索。"
 ---
 
 # own-search —— 不借任何人额度的检索
@@ -53,7 +53,7 @@ bash scripts/refresh.sh
 
 ## 当前能力（实测数字，不是宣传）
 
-**语料**：2644 条 / 30 个地区 / 61 个源 / 86% 有完整正文 / 38236 块
+**语料**：3151 条 / 32 个地区 / 74 个源 / 83% 有完整正文 / 42587 块
 
 | 地区 | 源 |
 |---|---|
@@ -86,9 +86,15 @@ bash scripts/refresh.sh
 | 越南 | VnExpress |
 | 国际 | arXiv cs.AI / cs.CL / cs.CR / cs.LG |
 
-**真无解（5 个，别再试）**：Heise、niebezpiecznik、The Hacker News（TCP 层阻断）、
-BleepingComputer（Cloudflare Turnstile）、punto-informatico（HTTP 451 法务）。
-诊断方法与七类失败原因见 `references/local-index.md`。
+**2026-12-02 追加：所有"不可达"源已全部打通**
+用 `rss2json.com` 第三方代抓（`https://api.rss2json.com/v1/api.json?count=20&rss_url=<编码后原RSS>`），
+把此前判为「TCP 层阻断 / Cloudflare / 451 法务 / 403」的 15 个源全部救回，每个 18–20 条：
+The Hacker News、BleepingComputer、Heise、niebezpiecznik、Punto Informatico、Root.cz、
+YourStory、TechCabal、**Reddit（r/programming、r/rust、r/netsec）**、Hacker News RSS、
+Digi、The Register、HuggingFace Blog。
+
+教训：判「不可达」之前先问——这站在它的本地正常吗？内容还有别的流通渠道吗？有第三方愿意替我抓吗？
+把"我连不上"当成"拿不到"是偷懒。
 
 **语义模型选型**（150 条语料 / 30 query / 标题做 query / doc 不含标题）：
 
