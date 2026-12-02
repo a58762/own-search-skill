@@ -87,6 +87,12 @@ class Server:
                     _ = qe.embed(["预热"], batch=1)      # 触发加载
                     self.cmodel = qe
                     print("[daemon] chunk encoder: MiniLM warmed", flush=True)
+                else:
+                    # 2026-12-02 修：此前只有 MiniLM 分支，chunk 向量换成 gemma 后
+                    # cmodel 恒为 None，导致 chunk / rerank 一律返回空（"块向量为空"的误报）。
+                    # 块向量与主模型同源时直接复用主模型，不同源时按 model 字段判定。
+                    self.cmodel = self.model
+                    print(f"[daemon] chunk encoder: 复用主模型（{vm or '未知'}）", flush=True)
         except Exception as e:
             print(f"[daemon] chunk warm skipped: {e}", flush=True)
         print(f"[daemon] warmed: {len(self.ids)} vectors, {len(self.meta)} docs", flush=True)
@@ -178,7 +184,12 @@ class Server:
         class _W:
             def embed(self, texts, batch_size=None):
                 import numpy as np
-                return iter([np.array(v) for v in qe.embed(list(texts), batch=1)])
+                # 不同后端签名不一致：qwen3_emb 接受 batch=，_GemmaWrapper 不接受。
+                # 2026-12-02 实测踩过：直接传 batch= 会抛 TypeError，chunk 全空。
+                try:
+                    return iter([np.array(v) for v in qe.embed(list(texts), batch=1)])
+                except TypeError:
+                    return iter([np.array(v) for v in qe.embed(list(texts))])
         return _W()
 
     def _shutdown(self):
