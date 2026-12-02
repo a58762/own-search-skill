@@ -15,6 +15,9 @@
 #   bash safe.sh bg <script> <log>     # 后台跑脚本（setsid 脱离）
 #   bash safe.sh wait <log> <pattern> [sec]  # 轮询等待日志出现某串
 set -u
+# tmux 在 /usr/bin 属 apt 包，沙箱重置会丢；持久副本在 workspace/bin/tmux
+TMUX=${TMUX_BIN:-/sandbox/workspace/bin/tmux}
+[ -x "$TMUX" ] || TMUX=tmux
 
 MODE=${1:-}
 shift || true
@@ -64,12 +67,12 @@ case "$MODE" in
     NAME=${1:?需要 session 名}
     CMD=${2:?需要命令}
     LOG=${3:-/dev/shm/tx-$NAME.log}
-    tmux kill-session -t "$NAME" 2>/dev/null || true
-    tmux new-session -d -s "$NAME" "$CMD > $LOG 2>&1; echo '__EXIT__' >> $LOG"
+    "$TMUX" kill-session -t "$NAME" 2>/dev/null || true
+    "$TMUX" new-session -d -s "$NAME" "$CMD > $LOG 2>&1; echo '__EXIT__' >> $LOG"
     echo "tmux session=$NAME log=$LOG"
     ;;
   txls)
-    tmux ls 2>&1 | head -20
+    "$TMUX" ls 2>&1 | head -20
     ;;
   txwait)
     # 等 tmux 任务结束（检测 __EXIT__ 标记）
