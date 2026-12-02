@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# py —— 带依赖路径的 python 启动器（持久层，属性：不依赖 .pth）
+#
+# 为什么需要它（三个真实踩坑）：
+#   1. zz_pylibs.pth 在 /usr/local/lib/python3.12/site-packages/，属**非持久层**，
+#      沙箱重置就丢；今天一天丢了 5 次，每次 heal 都要补。
+#   2. tmux 起的会话**不继承调用方的环境变量**，PYTHONPATH 传不进去，
+#      在 tmux 里跑任何用到 onnxruntime 的脚本都会 ModuleNotFoundError。
+#   3. 系统 python3 与实际项目依赖路径耦合在 .pth 上，是隐式依赖，排查时看不见。
+#
+# 解法：把 PYTHONPATH 显式写进这个 wrapper。它自己保证 pylibs 在位（缺则从 tar 解），
+# 然后把 PYTHONPATH 塞进去 exec python3。**不依赖 .pth，也不依赖环境继承。**
+#
+# 用法：py script.py args...   或   py -c "..."
+set -u
+PYLIBS=/opt/toolchain/pylibs
+TAR=/sandbox/workspace/toolchain-config/pylibs.tar.gz
+PY=/usr/local/bin/python3
+[ -x "$PY" ] || PY=$(command -v python3)
+
+# 只在真正缺包时才解压，避免每次启动都付 tar 的代价（幂等且快）
+if [ ! -d "$PYLIBS/onnxruntime" ]; then
+  if [ -f "$TAR" ]; then
+    mkdir -p /opt/toolchain
+    tar -xzf "$TAR" -C /opt/toolchain 2>/dev/null || true
+  fi
+fi
+
+export PYTHONPATH="$PYLIBS${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" "$@"
