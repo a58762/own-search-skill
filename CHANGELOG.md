@@ -2,6 +2,52 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.13（2026-12-02）"换 shell"的答案：不是换 shell，是绕过 shell
+
+**问题**：shell 有更好的替代软件吗？
+
+**查证结果（英/日/德三语一致）**
+
+| Shell | POSIX | 脚本能力 | 结论 |
+|---|---|---|---|
+| Bash | ✅ | 优秀 | **脚本/CI/服务器仍是首选** |
+| Zsh | 大部分 | 优秀 | 个人交互好，脚本不优于 bash |
+| Fish | ❌ | 自有语法 | 交互友好，脚本要重写 |
+| Nushell | ❌ | 需重写 | 结构化数据强，但**未到 1.0、学习成本最高** |
+
+社区原话（SumGuy）："Bash → nushell: **Highest conceptual lift**… **plan to keep bash around**"。
+HN 讨论：nushell「还没到 1.0，命令会变」。
+
+**所以：换 shell 不解决问题。**
+
+**真正的答案在 zylos.ai 的研究（2026-09）**
+
+> "Python's `subprocess.run([...], shell=False)`, Go's `exec.Command`, Rust's `std::process::Command`
+> follow the same **structured-argv model**. This **removes shell metacharacter interpretation**."
+
+一句话：**问题不是 shell 不好，是「把数据拼进命令字符串」这个动作本身有缺陷。**
+
+**本机实证（`/dev/shm/qtest`）**
+
+| 方式 | `a b.txt` | `c$d.txt` | `e"f.txt` |
+|---|---|---|---|
+| `ls $f`（bash 拼字符串） | ❌ 被空格切碎 | ✅ | — |
+| `subprocess.run(['ls', f])`（Python argv） | ✅ | ✅ | ✅ |
+
+**这就是我这些年反复踩的坑的根**：selftest 里那一堆 `\\\"` 转义、awk 过滤失效、
+`PYTHONPATH=/opt/...python3` 粘在一起（少个空格就废）——全是字符串拼接的锅。
+
+**新发现：ShellBench 研究**
+德语来源引用：agent 执行 shell 的失败里 **51% 是「遗漏」（omissions）**，
+而其中 87% 的情况下信息本来就摆在眼前。→ 印证 PUA 的「状态落文件」：
+**用清单防遗漏，比靠记性可靠**。
+
+**落地**
+- 新增 `scripts/safe.py`：用 `/proc/<pid>/cmdline` 直读进程（NUL 分隔，无分隔歧义），
+  替代 `ps | awk` 的有损解析；继承链保护 + 字面量匹配（不解释正则）。
+- 结论写进 SKILL.md：**复杂逻辑用 Python argv，胶水才用 bash。**
+
+
 ## v1.12（2026-12-02）长任务的真正解法：不是换软件，是换写法
 
 **用户的问题**：「那么多人用肯定有方法，到底是要换更好的软件、升级软件，还是其实有更好的写法？」
