@@ -78,21 +78,31 @@ python3 scripts/local_search.py stats
 结论：它们的失败原因完全不同，而且**只有一个类别是真无解**。上一轮把七类混成一句"不可达"，
 等于放弃了 9 个本可以救回来的源。
 
-| # | 真实原因 | 典型特征 | 无代理可解 | 涉及源 |
-|---|---|---|---|---|
-| A | TCP 层阻断 | DoH 解析出真实 IP，TCP 连接超时 | ❌ 物理无解 | Heise(193.99.144.85)、niebezpiecznik、The Hacker News |
-| B | Cloudflare Turnstile | 返回 "Just a moment..." / "Performing security verification" | ❌ lightpanda 也过不了 | BleepingComputer |
-| C | 站点主动拒绝 | HTTP 451（法务屏蔽） | ❌ 无权访问 | punto-informatico |
-| D | TLS/JA3 指纹被拦 | urllib 403 → `curl_cffi impersonate=chrome` 通过 | ✅ 已解决 | TechPoint、Canaltech、arXiv cs.LG |
-| E | RSS 端点位迁移 | 旧路径 404，新路径可用 | ✅ 已解决 | DailySocial `/feed`、ZDNet KR `/feed`、44bits `/feed.xml`、MikroBitti `/rss.xml`、Tweakers（`feeds.` 子域废→主域） |
-| F | 解析器不兼容 | 返回合法 XML 却解析 0 条 | ✅ 已解决 | Slashdot（RDF/RSS 1.0，item 带默认命名空间） |
-| G | 该语种另有可用源 | 原站被封，同语种他站可达 | ✅ 已解决 | VietnamNet → VnExpress（51 条） |
+| # | 真实原因 | 无代理可解 | 涉及源 |
+|---|---|---|---|
+| A | TCP 层阻断 | ✅ **代理代抓已解决** | Heise、niebezpiecznik、The Hacker News |
+| B | Cloudflare Turnstile | ✅ **代理代抓已解决** | BleepingComputer |
+| C | 站点主动拒绝（451） | ✅ **代理代抓已解决** | punto-informatico |
+| D | TLS/JA3 指纹被拦 | ✅ 已解决 | TechPoint、Canaltech、arXiv cs.LG |
+| E | RSS 端点位迁移 | ✅ 已解决 | DailySocial `/feed`、ZDNet KR `/feed`、44bits `/feed.xml`、MikroBitti `/rss.xml`、Tweakers（`feeds.` 子域废→主域） |
+| F | 解析器不兼容 | ✅ 已解决 | Slashdot（RDF/RSS 1.0，item 带默认命名空间） |
+| G | 该语种另有可用源 | ✅ 已解决 | VietnamNet → VnExpress（51 条） |
 
-**救回来的 9 个源**（2026-12-02）：TechPoint 20 / DailySocial 20 / Canaltech 50 / ZDNet KR 30 /
-44bits 30 / arXiv cs.LG 60 / Slashdot 15 / VnExpress 51 / Tweakers 40。
+**A/B/C 三类的关键是换问题定义（2026-12-02，用户点破）。**
+原先我判"物理无解"，是把「我连不上原站」等同于「拿不到内容」。实际上：
+德国人看 Heise 当然不用魔法，中文社区天天读 The Hacker News 的人也绝大多数不开代理——
+他们走的是**第三方代抓服务**。
 
-**真无解的 5 个**（不要再反复试）：Heise、niebezpiecznik、The Hacker News（A 类）、
-BleepingComputer（B 类）、punto-informatico（C 类）。
+**解法**：`https://api.rss2json.com/v1/api.json?count=20&rss_url=<URL编码后的原RSS>`
+由它的服务器代抓原 RSS 并返回 JSON，国内直连可达。实测把上表 A/B/C 三类 8 个源、
+再加上历史遗留的 Reddit 三条 / Hacker News RSS / Digi / The Register / HuggingFace Blog，
+**共 15 个全部打通，每个 18–20 条**。
+
+**判"不可达"之前必须问三个问题**：
+1. 这个站在**它的本地**正常吗？正常 → 问题在网络不在站。
+2. **内容**还有别的流通渠道吗？转载 / 聚合 / 代理 / 镜像。
+3. 有没有**第三方**愿意替我抓？rss2json、RSSHub 公共实例、feedx 等。
+把"我连不上"直接当成"拿不到"，是偷懒，不是结论。
 
 **关键教训：F 类最坑。** Slashdot 的 `<item>` 带默认命名空间 `{http://purl.org/rss/1.0/}item`，
 用 `root.iter("item")` 一条都找不到，会被误判成"源坏了"而永久放弃。
