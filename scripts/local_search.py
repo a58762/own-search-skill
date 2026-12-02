@@ -130,6 +130,44 @@ SOURCES = {
     "slashdot":   ("Slashdot（美）", "rss", "https://rss.slashdot.org/Slashdot/slashdotMain"),# RDF 格式，解析器已兼容
     "vnexpress":  ("VnExpress（越南）", "rss", "https://vnexpress.net/rss/tin-moi-nhat.rss"),   # 替代被封的 VietnamNet
     "tweakers":   ("Tweakers（荷兰）", "rss", "https://tweakers.net/feeds/nieuws.xml"),        # feeds. 子域已废，主域可用
+    # —— 2026-12-02 第二轮：用第三方 RSS 代理攻破"TCP 层阻断"
+    #    上一轮我把 The Hacker News / Heise / BleepingComputer 判成"物理无解"，是偷换了问题：
+    #    我要的是内容，不是"从原站拿内容"。社区早就通过代理服务在流通这些内容。
+    #    rss2json.com 由它自己的服务器代抓原 RSS 并返回 JSON，国内直连可达（实测 8/8 全通）。
+    #    这一条把"无解"的 5 个全部救回，另外顺手把上一轮剩下的 root.cz / YourStory / TechCabal 也救了。
+    "thn_r2j":  ("The Hacker News（美·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fthehackernews.com%2Ffeeds%2Fposts%2Fdefault"),
+    "bc_r2j":   ("BleepingComputer（美·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.bleepingcomputer.com%2Ffeed%2F"),
+    "heise_r2j":("Heise（德·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.heise.de%2Frss%2Fheise-atom.xml"),
+    "niebez_r2j":("niebezpiecznik（波兰·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fniebezpiecznik.pl%2Ffeed%2F"),
+    "punto_r2j":("Punto Informatico（意·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.punto-informatico.it%2Ffeed%2F"),
+    "root_r2j": ("Root.cz（捷克·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.root.cz%2Frss%2Fclanky%2F"),
+    "yourstory_r2j":("YourStory（印度·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fyourstory.com%2Ffeed"),
+    "techcabal_r2j":("TechCabal（尼日利亚·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Ftechcabal.com%2Ffeed%2F"),
+    # —— 2026-12-02 第三轮：回顾历史全部失败源，同一条通路继续救
+    #    Reddit 是从第一天起就 403 的老大难（官方站点与 old.reddit 都拒数据中心 IP），
+    #    经代理代抓直接通。digi.no / theregister 上一轮返回 HTML 导致"解析 0 条"，同理解决。
+    "reddit_prog":("Reddit r/programming（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fprogramming%2F.rss"),
+    "reddit_rust":("Reddit r/rust（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.reddit.com%2Fr%2Frust%2F.rss"),
+    "reddit_netsec":("Reddit r/netsec（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fnetsec%2F.rss"),
+    "hn_r2j":   ("Hacker News（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fnews.ycombinator.com%2Frss"),
+    "digi_r2j": ("Digi（挪威·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.digi.no%2Frss"),
+    "thereg_r2j":("The Register（英·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.theregister.com%2Fheadlines.atom"),
+    "hfblog_r2j":("HuggingFace Blog（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fhuggingface.co%2Fblog%2Ffeed.xml"),
 }
 
 def conn():
@@ -374,10 +412,22 @@ def parse_rss(raw):
 
 def parse_api(name, raw):
     """按数据结构判断，不靠源名硬编码——加新源时不必再改这里。
-    Algolia/HN 返回 {"hits":[...]}；Qiita 返回 [...]。"""
+    Algolia/HN 返回 {"hits":[...]}；Qiita 返回 [...]；
+    rss2json 返回 {"status":"ok","items":[...]}。"""
     d = json.loads(raw)
     out = []
-    if isinstance(d, dict) and "hits" in d:
+    if isinstance(d, dict) and "items" in d:
+        # rss2json.com：由它的服务器代抓原 RSS，返回 JSON，国内可直连。
+        # 用途：GFW 在 TCP 层阻断的站（The Hacker News / BleepingComputer / Heise），
+        # 原站握手根本连不上，但对社区来说内容一直在通过这类代理流通。
+        # 论据：2026-12-02 实测，THN 原站 DoH 能解析但 TCP 超时，rss2json 代抓返回 10 条含全文。
+        for it in d.get("items", []):
+            body = it.get("content") or it.get("description") or ""
+            out.append({"title": it.get("title") or "",
+                        "url": it.get("link") or "",
+                        "body": re.sub(r"<[^>]+>", " ", body).strip()[:3000],
+                        "ts": it.get("pubDate", "")})
+    elif isinstance(d, dict) and "hits" in d:
         for h in d.get("hits", []):
             out.append({"title": h.get("title") or "",
                         "url": h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}",
