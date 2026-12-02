@@ -190,6 +190,14 @@ s=open('$SELF/scripts/local_search.py').read()
 assert '[:8000]' in s\""
 t "bench_modes.py 存在" "test -f '$SELF/scripts/bench_modes.py'"
 
+echo "=== 15. 环境与命令安全（v1.11）==="
+t "env_doctor.sh 存在" "test -f '$SELF/scripts/env_doctor.sh'"
+t "env_doctor 语法正确" "bash -n '$SELF/scripts/env_doctor.sh'"
+t "safe.sh 存在" "test -f '$SELF/scripts/safe.sh'"
+t "safe.sh 语法正确" "bash -n '$SELF/scripts/safe.sh'"
+# 关键：safe.sh kill 必须排除自身与 shell，否则会自杀（本会话踩过）
+t "safe.sh kill 不会自杀" "bash '$SELF/scripts/safe.sh' kill 'zzz_no_such_proc_zzz' 2>&1 | grep -q '已排除自身'"
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
