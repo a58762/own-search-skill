@@ -2,6 +2,45 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.8（2026-12-02）根治"每次返工"：把反复踩的坑做成自愈
+
+**用户的要求**：「把之前出问题的东西想办法搞定，省的每次都返工。」
+
+本会话里同一类问题反复出现，逐条查一手资料后处理：
+
+| # | 反复出现的问题 | 出现的次数 | 根治方式 | 实测 |
+|---|---|---|---|---|
+| 1 | 沙箱重置后 `/opt` 被清，依赖全丢 | 本会话 3 次 | `scripts/heal.sh` 幂等对账（缺则补，有则 noop） | 首跑修复 2 项，二跑 0 修复/10 noop |
+| 2 | SQLite 写入慢 + `database is locked` | 2 次 | WAL + synchronous=NORMAL + busy_timeout=30s | **5.32s → 0.42s（12.6×）** |
+| 3 | doc embed 被 chunk-embed 的锁挡住 | 1 次 | busy_timeout（同上） | 不再报错 |
+| 4 | GitHub API `RemoteDisconnected` | 2 次 | 指数退避 + 抖动重试（4 次） | 一次通过 |
+| 5 | 源站瞬时抖动被当成"不可用" | 多次 | `get()` 重试改为指数退避 + 抖动 | — |
+| 6 | pylibs 持久包过期（不含新依赖） | 1 次 | 重打包 135M → **173M**，含 onnxruntime/curl_cffi/tokenizers/trafilatura | 6984 文件校验通过 |
+| 7 | daemon 重置后消失，查询退化 20s | 2 次 | heal.sh 检查 socket 并自动拉起 | 已修复 |
+
+**同时排除一个无效方案（省得下次再试）**
+社区（Manticore 官方博客、cloudai.pt）说 ONNX 的 `intra_op_num_threads` 调优和关闭 spinning 能提速。
+**本机实测（3 核 / batch=8 / 32 条）**：默认 2.33s、intra=3 关 spin 2.96s —— **反而更慢**。
+结论：默认配置即最优，不调。向量一致性 cos=1.00000（确认没算错）。
+脚本保留在 `scripts/bench_ort_threads.py`，换机器时可复测。
+
+**SQLite PRAGMA 的本机实测**（`scripts/bench_sqlite.py`，2000 行 × 3KB，fuse 盘）
+| 方案 | 写入 | 相对 |
+|---|---|---|
+| 默认（DELETE + FULL） | 5.32s | 1.0× |
+| busy_timeout + cache 64MB | 5.29s | 1.0× |
+| **WAL + NORMAL** | **0.42s** | **12.6×** |
+| WAL + NORMAL + cache + temp_store | 0.43s | 12.2× |
+
+**关键提醒**：WAL 模式下数据先落 `-wal` 文件，**备份/打包 DB 时必须同时带上 `-wal` 和 `-shm`**，否则会丢数据。
+
+**关于 chunk-embed 速度的诚实说明**
+WAL 之后 91ms/块（此前 180 → 99 → 91）。提升只有 8%，因为瓶颈是**模型推理本身**（73ms/块），不是写入。
+想再快只能多进程并行，但 3 核收益有限、复杂度高，暂不做。全量 42587 块约 64 分钟。
+
+**pua-pro 联动**：`boot.sh` 末尾已挂 `heal.sh` 钩子，会话开头自动对账。
+
+
 ## v1.7（2026-12-02）推翻自己：所谓"TCP 层阻断物理无解"是我偷换了问题
 
 **用户的反驳**：「既然是社区，那就默认很多人在用，不可能人人都有魔法，一定是你没找到。」
