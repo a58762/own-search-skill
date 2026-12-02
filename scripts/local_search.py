@@ -447,7 +447,7 @@ def parse_api(name, raw):
             body = it.get("content") or it.get("description") or ""
             out.append({"title": it.get("title") or "",
                         "url": it.get("link") or "",
-                        "body": re.sub(r"<[^>]+>", " ", body).strip()[:3000],
+                        "body": re.sub(r"<[^>]+>", " ", body).strip()[:8000],
                         "ts": it.get("pubDate", "")})
     elif isinstance(d, dict) and "hits" in d:
         for h in d.get("hits", []):
@@ -1100,7 +1100,13 @@ class _Reranker:
 
 
 def _apply_rerank(q, rows, topn=20):
-    """对前 topn 条按 cross-encoder 分数重排"""
+    """对前 topn 条按 cross-encoder 分数重排。
+
+    2026-12-02 修 bug：原实现就地写回 head[i] = dict(head[idx], ...)，
+    当 idx < i 时 head[idx] 已被前一次赋值覆盖，导致条目重复/丢失，
+    实测 rerank 后 R@1 从 0.767 掉到 0.000（完全错乱）。
+    正确做法：先按 order 取好副本，再整体替换。
+    """
     if not rows:
         return rows
     head, tail = rows[:topn], rows[topn:]
@@ -1109,11 +1115,10 @@ def _apply_rerank(q, rows, topn=20):
         passages = [(r.get("snippet") or r.get("title") or "") for r in head]
         sc = rr.score(q, passages)
         order = sorted(range(len(head)), key=lambda i: -sc[i])
-        for i, idx in enumerate(order):
-            head[i] = dict(head[idx], score=float(sc[idx]))
+        new_head = [dict(head[idx], score=float(sc[idx])) for idx in order]
     except Exception:
         return rows
-    return head + tail
+    return new_head + tail
 
 def cmd_sem_chunk(args):
     c = conn()
