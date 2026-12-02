@@ -154,6 +154,29 @@ t "daemon 源码无 return 后死代码" "python3 -c \"
 s=open('$SELF/scripts/search_daemon.py').read()
 assert 'return _W()\n        if cmd' not in s\""
 
+echo "=== 14. 实测出来的坑（v1.9）==="
+# 坑1：import random 曾"假添加"——脚本打印 added 但实际没写进文件，
+#      导致 get() 里 random.uniform 抛 NameError，canaltech/zdnet_kr 全挂。
+t "local_search 真的 import 了 random" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+import local_search as L
+assert hasattr(L,'random') and hasattr(L.random,'uniform')\""
+# 坑2：daemon 只有 MiniLM 分支，chunk 向量换成 gemma 后 cmodel 恒为 None → chunk/rerank 全空
+t "daemon 有非 MiniLM 的 chunk 编码器分支" "python3 -c \"
+s=open('$SELF/scripts/search_daemon.py').read()
+i=s.index('if \\\"MiniLM\\\" in vm')
+assert 'else:' in s[i:i+1400]\""
+# 坑3：daemon 闲置退出后用户撞冷启动，客户端必须自动拉起
+t "s.py 有自动拉起 daemon 逻辑" "grep -q '_autostart' '$SELF/scripts/s.py'"
+t "s.py --status 不触发拉起（只读）" "grep -q 'autostart=False' '$SELF/scripts/s.py'"
+# 坑4：e2e 曾直接重跑 chunk-index，把 42587 条向量删光。测试不能改数据。
+t "e2e 不实际执行 chunk-index（防破坏）" "python3 -c \"
+s=open('$SELF/scripts/e2e_test.py').read()
+i=s.index('def check_chunk_idempotent'); j=s.index('def check_daemon')
+body=s[i:j]
+assert 'subprocess' not in body, 'e2e 的 chunk 检查调用了外部命令'\""
+t "e2e_test.py 存在" "test -f '$SELF/scripts/e2e_test.py'"
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
