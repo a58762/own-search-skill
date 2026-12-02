@@ -113,6 +113,22 @@ t "无重复定义的 cmd_chunk_index" "python3 -c \"
 s=open('$SELF/scripts/local_search.py').read()
 assert s.count('def cmd_chunk_index(')==1\""
 
+echo "=== 12. 第三方代抓通路（v1.7：攻破 TCP 层阻断）==="
+t "parse_api 支持 rss2json 的 items 结构" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import parse_api
+x=b'{\\\"status\\\":\\\"ok\\\",\\\"items\\\":[{\\\"title\\\":\\\"T\\\",\\\"link\\\":\\\"https://x/1\\\",\\\"content\\\":\\\"<p>D</p>\\\",\\\"pubDate\\\":\\\"2026-12-01\\\"}]}'
+r=parse_api('x',x); assert len(r)==1 and r[0]['url']=='https://x/1'\""
+t "SOURCES 含 thn_r2j（The Hacker News）" "grep -q '\"thn_r2j\"' '$SELF/scripts/local_search.py'"
+t "SOURCES 含 bc_r2j（BleepingComputer）" "grep -q '\"bc_r2j\"' '$SELF/scripts/local_search.py'"
+t "SOURCES 含 heise_r2j（Heise）" "grep -q '\"heise_r2j\"' '$SELF/scripts/local_search.py'"
+t "SOURCES 含 reddit_prog（Reddit）" "grep -q '\"reddit_prog\"' '$SELF/scripts/local_search.py'"
+t "SOURCES 含 hn_r2j（HN 代理）" "grep -q '\"hn_r2j\"' '$SELF/scripts/local_search.py'"
+t "SOURCES 含 hfblog_r2j（HuggingFace）" "grep -q '\"hfblog_r2j\"' '$SELF/scripts/local_search.py'"
+t "rss2json 源数量 ≥ 15" "python3 -c \"
+s=open('$SELF/scripts/local_search.py').read()
+assert s.count('api.rss2json.com/v1/api.json')>=15\""
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
