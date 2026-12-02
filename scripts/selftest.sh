@@ -220,6 +220,12 @@ t "GNU parallel 可用" "command -v parallel >/dev/null"
 t "parallel 有结构化 joblog" "cd /dev/shm && rm -f zz_jl.log && printf '1\\n' | parallel --joblog zz_jl.log 'true' >/dev/null 2>&1; grep -q Exitval zz_jl.log"
 t "文档记录 11 个候选清单" "grep -q 'mcp-background-job' '$SELF/CHANGELOG.md'"
 
+echo "=== 16. jobd：复用 MCP 实现，绕过 MCP 宿主（v1.15）==="
+t "jobd.py 存在" "test -f '$SELF/scripts/jobd.py'"
+t "js.py 存在" "test -f '$SELF/scripts/js.py'"
+t "JobManager 源码在持久层" "test -d /sandbox/workspace/.third_party/mcp_background_job/src/mcp_background_job"
+t "jobd 端到端（提交→状态→输出）" "bash '$SELF/scripts/_jobd_test.sh' | grep -q JOBD_TEST_PASS"
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
