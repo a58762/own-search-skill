@@ -175,7 +175,18 @@ def conn():
     # 而读操作根本不需要建表。实测把 search 从 1.6s 降到 0.1s 级别。
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     fresh = not os.path.exists(DB)
-    c = sqlite3.connect(DB)
+    c = sqlite3.connect(DB, timeout=30)
+    # 2026-12-02 在**本沙箱 fuse 盘**实测（scripts/bench_sqlite.py，2000 行 × 3KB）：
+    #   默认(DELETE+FULL) 5.32s → WAL+NORMAL 0.42s，12.6 倍。
+    #   busy_timeout 单独消掉 "database is locked"（doc embed 与 chunk-embed 并发时踩过）。
+    # 依据：HN 26108042 与多篇生产实践一致（WAL 写 TPS 3-10×，synchronous=NORMAL 再 2-5×）。
+    # 注意：WAL 下数据先落 -wal 文件，备份/打包时必须带上同名的 -wal、-shm。
+    for _p in ("journal_mode=WAL", "synchronous=NORMAL",
+               "busy_timeout=30000", "cache_size=-64000"):
+        try:
+            c.execute(f"PRAGMA {_p}")
+        except sqlite3.Error:
+            pass
     if not fresh:
         try:
             c.execute("SELECT 1 FROM docs LIMIT 1")
@@ -280,7 +291,9 @@ def get(url, timeout=20, retries=2):
             except Exception as e:
                 last = e
                 continue
-        time.sleep(1 + attempt)
+        # 指数退避 + 抖动：瞬时抖动（RemoteDisconnected / 超时）不该直接判源不可用。
+        # 依据：2026-12-02 实测 GitHub API 与部分源站出现连接被中途断开，重试即恢复。
+        time.sleep((2 ** attempt) * 0.5 + random.uniform(0, 0.5))
     raise last
 
 # 轻量 headless 浏览器：Zig 写的 lightpanda，单文件 75MB（Chromium 约 2GB），走 CDP，
