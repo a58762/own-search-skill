@@ -23,7 +23,7 @@
   python3 local_search.py search "异步" --limit 10
   python3 local_search.py stats
 """
-import argparse, json, os, re, sqlite3, sys, time, urllib.error, urllib.request, urllib.parse
+import argparse, json, os, random, re, sqlite3, sys, time, urllib.error, urllib.request, urllib.parse
 from xml.etree import ElementTree as ET
 
 def _ensure_deps():
@@ -168,6 +168,15 @@ SOURCES = {
                  "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.theregister.com%2Fheadlines.atom"),
     "hfblog_r2j":("HuggingFace Blog（代理）", "api",
                  "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fhuggingface.co%2Fblog%2Ffeed.xml"),
+    # —— 2026-12-02 第四次：直连通路在沙箱重置后失效的源，统一走代理兜底
+    #    canaltech / zdnet_kr 原本直连可用（50 / 30 条），重置后变 Timeout / ConnectionError。
+    #    这类"时通时不通"的源不该在直连上赌，直接给代理版本做冗余。
+    "canaltech_r2j":("Canaltech（巴西·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fwww.canaltech.com.br%2Frss%2F"),
+    "zdnetkr_r2j":("ZDNet Korea（代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Fzdnet.co.kr%2Ffeed"),
+    "linuxfr_r2j":("LinuxFr（法·代理）", "api",
+                 "https://api.rss2json.com/v1/api.json?count=20&rss_url=https%3A%2F%2Flinuxfr.org%2Fnews.atom"),
 }
 
 def conn():
