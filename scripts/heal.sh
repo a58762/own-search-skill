@@ -134,6 +134,16 @@ else
   bad "bin:tmux" "缺失" "bash $WS/bin/make_tmux_portable.sh（需系统 tmux 先 apt install）"
 fi
 
+# ── 5.7 GNU parallel（2026-12-03）
+# 批量任务（76 个源并行抓）用它 + --joblog 拿 Exitval，比循环+文本日志可靠。
+# apt 包，重置会丢，缺则装。
+if command -v parallel >/dev/null 2>&1; then
+  ok "bin:parallel"
+else
+  apt-get install -y parallel >/dev/null 2>&1
+  command -v parallel >/dev/null 2>&1 && need "bin:parallel" || bad "bin:parallel" "apt 装不上"
+fi
+
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
 if python3 -c "
 import socket
