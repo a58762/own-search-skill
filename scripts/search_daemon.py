@@ -144,19 +144,10 @@ class Server:
             self.__init__()
             self.warm()
             return {"ok": True, "reloaded": True}
-
-    def _chunk_model(self):
-        """返回一个只做 query 编码的轻量包装，避免 _do_sem_chunk 内部重复重置 session"""
-        if self.cmodel is None:
-            return None
-        qe = self.cmodel
-
-        class _W:
-            def embed(self, texts, batch_size=None):
-                import numpy as np
-                return iter([np.array(v) for v in qe.embed(list(texts), batch=1)])
-        return _W()
         if cmd == "hybrid":
+            # RRF 融合（Reciprocal Rank Fusion, K=60）：把词面与语义两路排名融合。
+            # 踩坑记录：这段代码曾被误插进 _chunk_model() 的 return 之后，
+            # 成了永不执行的死代码，导致 hybrid 命令返回空——"未命中"持续了整整一轮排查。
             import numpy as np
             sem = self._sem_rows(q, 30)
             bm = L._do_search(c, q, 30)
@@ -177,7 +168,18 @@ class Server:
                     merged.append(r2)
             merged.sort(key=lambda x: -x["score"])
             return merged[:limit]
-        raise ValueError(f"unknown cmd {cmd}")
+
+    def _chunk_model(self):
+        """返回一个只做 query 编码的轻量包装，避免 _do_sem_chunk 内部重复重置 session"""
+        if self.cmodel is None:
+            return None
+        qe = self.cmodel
+
+        class _W:
+            def embed(self, texts, batch_size=None):
+                import numpy as np
+                return iter([np.array(v) for v in qe.embed(list(texts), batch=1)])
+        return _W()
 
     def _shutdown(self):
         time.sleep(0.2)
