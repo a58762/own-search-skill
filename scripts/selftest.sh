@@ -198,7 +198,7 @@ t "safe.sh 语法正确" "bash -n '$SELF/scripts/safe.sh'"
 # 关键：safe.sh kill 必须排除自身与 shell，否则会自杀（本会话踩过）
 t "safe.sh kill 不会自杀" "bash '$SELF/scripts/safe.sh' kill 'zzz_no_such_proc_zzz' 2>&1 | grep -q '已排除自身'"
 # 2026-12-02：长任务的真正解法是 tmux（主命令 0.015s 返回），不是 setsid nohup
-t "tmux 可用" "command -v tmux >/dev/null"
+t "tmux 可用" "/sandbox/workspace/bin/tmux -V >/dev/null 2>t "tmux 可用" "command -v tmux >/dev/null"1 || command -v tmux >/dev/null"
 t "safe.sh 有 tx（tmux）模式" "grep -q 'tx)' '$SELF/scripts/safe.sh'"
 t "safe.sh 有 txwait 模式" "grep -q 'txwait)' '$SELF/scripts/safe.sh'"
 # .pth 在非持久层，一天会丢多次；wrapper 自带 PYTHONPATH 不依赖它
@@ -215,6 +215,10 @@ t "可移植 tmux 存在" "test -x /sandbox/workspace/bin/tmux"
 t "可移植 tmux 远行" "/sandbox/workspace/bin/tmux -V >/dev/null 2>&1"
 t "safe.sh 用 TMUX 变量" "grep -q 'TMUX_BIN' '$SELF/scripts/safe.sh'"
 t "safe.py 用 TMUX 常量" "grep -q 'TMUX = ' '$SELF/scripts/safe.py'"
+# 2026-12-03：穷尽 2026 新软件后的结论
+t "GNU parallel 可用" "command -v parallel >/dev/null"
+t "parallel 有结构化 joblog" "cd /dev/shm && rm -f zz_jl.log && printf '1\\n' | parallel --joblog zz_jl.log 'true' >/dev/null 2>&1; grep -q Exitval zz_jl.log"
+t "文档记录 11 个候选清单" "grep -q 'mcp-background-job' '$SELF/CHANGELOG.md'"
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
