@@ -22,10 +22,45 @@ SOCK = os.environ.get("OWN_SEARCH_SOCK", "/tmp/own-search.sock")
 MODE = {"hybrid": "hybrid", "sem": "sem", "bm25": "search", "search": "search", "chunk": "sem_chunk"}
 
 
-def call(req, timeout=30.0):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(SOCK)
+def _autostart():
+    """daemon 不在时自动拉起。
+    为什么必须这么做：daemon 有闲置超时（默认 1800s），闲置后自己退出；
+    用户隔一段时间再查就会撞上"daemon 未启动"，体验等于每次冷启动 20 秒。
+    客户端负责兜底，用户不该知道 daemon 的存在。
+    只在连接失败时才会走到这里，正常查询零额外开销。"""
+    import subprocess
+    import time
+    up = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daemon_up.sh")
+    if not os.path.isfile(up):
+        return False
+    subprocess.Popen(["bash", up], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    # 等 socket 出现（预热 42587 块大约 40-70 秒，这里给足 90 秒）
+    for _ in range(180):
+        if os.path.exists(SOCK):
+            try:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.settimeout(1.0)
+                probe.connect(SOCK)
+                probe.close()
+                return True
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False
+
+
+def call(req, timeout=30.0, autostart=True):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCK)
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        if not autostart or not _autostart():
+            raise
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCK)
     s.sendall(json.dumps(req).encode() + b"\n")
     buf = b""
     while not buf.endswith(b"\n"):
@@ -44,7 +79,7 @@ def main():
         return 4
     if "--status" in args:
         try:
-            r = call({"cmd": "ping"}, 2.0)
+            r = call({"cmd": "ping"}, 2.0, autostart=False)
             print(f"daemon 运行中 pid={r.get('pid')} model={r.get('model')}")
             return 0
         except Exception:
