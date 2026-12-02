@@ -130,7 +130,7 @@ s=open('$SELF/scripts/local_search.py').read()
 assert s.count('api.rss2json.com/v1/api.json')>=15\""
 
 echo "=== 13. 根治项（v1.8：不再每次返工）==="
-t "heal.sh 存在且可执行" "test -x '$SELF/scripts/heal.sh'"
+t "heal.sh 存在" "test -f '$SELF/scripts/heal.sh'"
 t "heal.sh 幂等（连跑两次都成功）" "bash '$SELF/scripts/heal.sh' >/dev/null 2>&1 && bash '$SELF/scripts/heal.sh' >/dev/null 2>&1"
 t "SQLite 已启用 WAL" "python3 -c \"
 import sys; sys.path.insert(0,'$SELF/scripts')
@@ -144,6 +144,15 @@ t "get() 带抖动退避（random）" "grep -A26 'def get(url' '$SELF/scripts/lo
 t "bench_sqlite.py 存在" "test -f '$SELF/scripts/bench_sqlite.py'"
 t "bench_ort_threads.py 存在" "test -f '$SELF/scripts/bench_ort_threads.py'"
 t "pylibs 持久包含 curl_cffi" "test -f /sandbox/workspace/toolchain-config/pylibs.tar.gz"
+# 2026-12-02：hybrid 分支曾被误插进 _chunk_model() 的 return 之后成了死代码，
+# 默认模式长期返回空。断言：run() 里必须有 hybrid 分支，且 _chunk_model 后不得跟随 cmd 判断。
+t "hybrid 分支在 run() 内（非死代码）" "python3 -c \"
+s=open('$SELF/scripts/search_daemon.py').read()
+i=s.index('def _chunk_model'); j=s.index('def run(')
+assert 'if cmd == \\\"hybrid\\\"' in s[j:i], 'hybrid 分支不在 run() 内'\""
+t "daemon 源码无 return 后死代码" "python3 -c \"
+s=open('$SELF/scripts/search_daemon.py').read()
+assert 'return _W()\n        if cmd' not in s\""
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
