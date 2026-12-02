@@ -129,6 +129,22 @@ t "rss2json 源数量 ≥ 15" "python3 -c \"
 s=open('$SELF/scripts/local_search.py').read()
 assert s.count('api.rss2json.com/v1/api.json')>=15\""
 
+echo "=== 13. 根治项（v1.8：不再每次返工）==="
+t "heal.sh 存在且可执行" "test -x '$SELF/scripts/heal.sh'"
+t "heal.sh 幂等（连跑两次都成功）" "bash '$SELF/scripts/heal.sh' >/dev/null 2>&1 && bash '$SELF/scripts/heal.sh' >/dev/null 2>&1"
+t "SQLite 已启用 WAL" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import conn
+assert conn().execute('PRAGMA journal_mode').fetchone()[0].lower()=='wal'\""
+t "SQLite busy_timeout ≥ 5000" "python3 -c \"
+import sys; sys.path.insert(0,'$SELF/scripts')
+from local_search import conn
+assert conn().execute('PRAGMA busy_timeout').fetchone()[0]>=5000\""
+t "get() 带抖动退避（random）" "grep -A26 'def get(url' '$SELF/scripts/local_search.py' | grep -q 'random.uniform'"
+t "bench_sqlite.py 存在" "test -f '$SELF/scripts/bench_sqlite.py'"
+t "bench_ort_threads.py 存在" "test -f '$SELF/scripts/bench_ort_threads.py'"
+t "pylibs 持久包含 curl_cffi" "test -f /sandbox/workspace/toolchain-config/pylibs.tar.gz"
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
