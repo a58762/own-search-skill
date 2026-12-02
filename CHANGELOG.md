@@ -2,6 +2,55 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.12（2026-12-02）长任务的真正解法：不是换软件，是换写法
+
+**用户的问题**：「那么多人用肯定有方法，到底是要换更好的软件、升级软件，还是其实有更好的写法？」
+
+**查一手资料的结论**
+
+| 方向 | 查到什么 | 判断 |
+|---|---|---|
+| 同类工具（Claude Code） | 有原生 `run_in_background: true` 参数，`/tasks` 管理后台任务 | **我的 shell 工具没有这个参数**，用不了 |
+| 同类工具（Issue #102511） | 自动后台命令有自己的进程组，编排器杀不到 | 说明后台化本身是标准做法 |
+| 终端会话保持 | **tmux** 是社区标准答案（"Pick tmux if you're choosing today"） | ✅ 可行 |
+| nohup | 只能保进程存活，不管输出管道 | 我一直在用，但不够干净 |
+
+**答案：换写法——用 tmux。** 不需要换软件（我的工具确实没有 background 参数），也不需要升级（tmux 已经装了）。
+
+**实测数据**
+
+| 方式 | 主命令返回耗时 | 后台可靠性 |
+|---|---|---|
+| `setsid nohup cmd &` | 取决于重定向是否干净 | 偶发挂住（管道继承） |
+| **`tmux new-session -d`** | **0.015s** | 独立 server + 会话，子进程不继承任何 fd |
+| tmux 跑 2 分钟 bench | **0.028s** | 正常结束，`__EXIT__` 标记写入 |
+
+**第二个发现：tmux 不继承环境变量**
+
+第一次用 tmux 跑 bench 时 `ModuleNotFoundError: onnxruntime`。查下来两层原因：
+1. tmux 起的会话是干净 shell，`PYTHONPATH` 传不进去
+2. 更根本的是：`zz_pylibs.pth` 在 `/usr/local/lib/python3.12/site-packages/`，属**非持久层**，今天一天丢了 **5 次**
+
+**解法：`bin/py` wrapper（持久层）**
+
+```bash
+#!/usr/bin/env bash
+# 自己设 PYTHONPATH，不依赖 .pth，也不依赖环境继承
+export PYTHONPATH="/opt/toolchain/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/local/bin/python3 "$@"
+```
+
+实测：删掉 `.pth` 后 `./bin/py -c "import onnxruntime"` 仍成功；
+在 tmux 里 `py -c "import onnxruntime,curl_cffi,numpy"` 输出 `TMUX_DEPS_OK`。
+
+**这一条把两个独立问题一起解决了**：`.pth` 易失 + tmux 不继承环境。
+
+**新增**
+- `scripts/safe.sh tx|txls|txwait` —— tmux 封装（后台启动 / 列表 / 等待完成）
+- `bin/py` —— 带依赖路径的 python 启动器
+- heal.sh 增加 wrapper 检查
+
+
 ## v1.10（2026-12-02）翻历史账单：又挖出 2 个，澄清 1 个伪问题
 
 **方法**：用 `memory_recall` 检索历史会话，把所有「待办 / 边界 / 没做」的条目摘出来，
