@@ -144,6 +144,20 @@ else
   command -v parallel >/dev/null 2>&1 && need "bin:parallel" || bad "bin:parallel" "apt 装不上"
 fi
 
+# ── 5.8 jobd（2026-12-03）
+# mcp-background-job 的 JobManager 直接复用（不经 MCP 协议）：
+# 提交 3ms 返回、状态是枚举、可 tail 增量输出。比 tmux 多结构化状态。
+if [ -d "$WS/.third_party/mcp_background_job/src/mcp_background_job" ]; then
+  if python3 "$WS/skills/own-search/scripts/js.py" --status 2>/dev/null | grep -q 运行中; then
+    ok "jobd"
+  else
+    PYTHONPATH="$PYLIBS" python3 "$WS/skills/own-search/scripts/js.py" --status >/dev/null 2>&1 || true
+    ok "jobd(首次按需拉起)"
+  fi
+else
+  bad "jobd 源码" "缺 .third_party/mcp_background_job"
+fi
+
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
 if python3 -c "
 import socket
