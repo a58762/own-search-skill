@@ -2,6 +2,60 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.15（2026-12-03）"平台不支持 MCP"的破解：只用它的实现，不用它的协议
+
+**上一版的错**：我判定「平台不支持 MCP → MCP 全家用不了」。
+这是把**协议**和**实现**混为一谈。MCP server 只是普通进程，不需要宿主加载。
+
+**掀开 mcp-background-job 看实现**
+
+克隆源码后看 `src/mcp_background_job/`：
+
+| 文件 | 作用 |
+|---|---|
+| `server.py` | FastMCP 薄壳，7 个 `@mcp.tool()` |
+| **`service.py`** | **真正干活的 `JobManager` 类** |
+| `process.py` | subprocess 封装 |
+| `models.py` | Pydantic 数据模型 |
+
+**关键洞察**：`JobManager` 是普通 Python 类，7 个方法全是 async，**不依赖 MCP 任何东西**：
+`execute_command` / `get_job_status` / `get_job_output` / `tail_job_output` / `interact_with_job` / `kill_job` / `list_jobs`。
+
+**所以：直接 import 它，用 Unix socket 包一层，不需要 MCP 宿主。**
+
+**实测数据**
+
+| 方式 | 主命令返回 | 状态获取 | 输出读取 |
+|---|---|---|---|
+| `tmux new-session -d` | 15ms | 只能 `grep` 文本 | `tail` 文件 |
+| **`JobManager.execute_command`** | **3ms** | **枚举** running/completed/failed/killed | **`tail_job_output(n)`** |
+
+**实现踩的两个坑**
+
+1. **`execute_command` 不经 shell**：传 `"sleep 8; echo x"` 会被切成
+   `["sleep","8;","echo","x"]`，`sleep` 报「无效的时间间隔 'echo'」。
+   → 必须显式包 `bash -c`。
+2. **`pkill -f jobd.py` 又自杀了**（第 4 次）。
+   → 当场用自己写的 `safe.py kill jobd.py` 解决，这正是它存在的意义。
+
+**落地**
+- `.third_party/mcp_background_job/`（741K，源码进持久层）
+- `scripts/jobd.py` —— JobManager 常驻服务，Unix socket + JSON 行协议
+- `scripts/js.py` —— 极简客户端（含自动拉起），用法：
+  ```
+  js.py run "sleep 30; echo done"   # 3ms 返回 job_id
+  js.py status <id>                  # completed / running / failed
+  js.py tail <id> 20                 # 增量输出
+  js.py kill <id>
+  ```
+- heal.sh 检查 jobd + 源码
+- selftest 140 项全绿（新增 4 项，含端到端 run→status→tail）
+
+**这条的意义**
+「不支持 X 协议」不等于「用不了 X 的实现」。看源码找真正干活的类，
+把它当普通库用，比等平台支持快得多。
+
+
 ## v1.14（2026-12-03）穷尽 2026 新软件：11 个候选，逐个查证
 
 **上一版的错**：我搜到 `agentsh.org` 却一眼带过，就下了「bash 最优」的结论。这轮把 2026 年所有相关新东西列全，逐个查能不能用。
