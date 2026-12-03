@@ -2,6 +2,74 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.16（2026-12-03）2010–2026 进程管理选型：跑了 4 个，落地 2 个
+
+**方法**：多语种搜（英/日/德）+ 官方 release 查证 + 实机跑通 + `strings` 逆向。
+
+### 候选表（按首次发布时间）
+
+| 工具 | 首发 | 语言 | 许可 | 2026 状态 | 本机实测 |
+|---|---|---|---|---|---|
+| **s6** | 2014 | C | ISC | 活跃 | ✅ **已是 PID 1**（`s6-svscan -d4 -- /run/service`） |
+| Supervisor | 2004 | Python | BSD | 维护模式 | 未测（需 Python2 遗留依赖） |
+| Systemd | 2010 | C | LGPL | 活跃 | ❌ 容器内无法作 PID 1 |
+| Forever | 2012 | JS | MIT | 维护模式 | 未测（需 Node） |
+| PM2 | 2013 | JS | AGPL | 活跃 | 未测（需 Node，AGPL） |
+| GNU parallel | 2011 | Perl | GPL | 活跃 | ✅ 已装，`--joblog` 有 Exitval |
+| runit | 2004 | C | BSD | 活跃 | ❌ 未装 |
+| tmux | 2007 | C | ISC | 活跃 | ✅ 已持久化，15ms 返回 |
+| **mcp-background-job** | 2026 | Python | MIT | 活跃 | ✅ **3ms 返回，结构化状态** |
+| **OxMgr** | 2026 | **Rust** | MIT | 活跃 | ✅ **CPU/RAM/HEALTH 全有** |
+| Circus | 2013 | Python | Apache | 低活跃 | 未测 |
+| process-compose | 2022 | Go | Apache | 活跃 | 未测（需 Go 环境） |
+
+### 最终选定（各管一摊）
+
+| 场景 | 工具 | 理由 |
+|---|---|---|
+| 一次性长任务 | **tmux** | 最简单，15ms 返回，无状态 |
+| 需要状态/监控 | **OxMgr** | CPU/RAM/HEALTH + restart policy |
+| 需要 API 调用 | **JobManager**（mcp-background-job） | 3ms，结构化枚举 |
+| 常驻服务（崩了要拉起） | **s6** | 已是 PID 1，零依赖 |
+| 批量任务 | **GNU parallel** | `--joblog` → Exitval |
+
+### 逆向发现（`strings` + 实测）
+
+**OxMgr 实现细节**
+- 用 `sh -lc` 执行命令（所以支持复合命令）
+- 自带 `CronScheduler`（沙箱无 cron，这是补位方案）
+- 有 IPC（`daemon.key` + `OXMGR_DAEMON_ADDR`），daemon 模式
+- 支持 `XDG_DATA_HOME` 改数据目录
+
+**OxMgr 的两个硬限制（实测）**
+1. **参数解析有 bug**：`-` 开头的参数会被它自己吃掉，`--` 也挡不住。
+   `oxmgr start ... bash -c "..."` → `unexpected argument '-c'`。
+   → 只能传**脚本文件**。
+2. **数据目录不能在 fuse 盘**：workspace 的 chmod 无效（恒 777），
+   它会报 `refusing IPC key ... mode 777`。
+   → 数据目录用默认 `/root/.local/share/oxmgr`（不持久，但只存进程状态，无所谓）。
+
+**落地**
+- `bin/oxmgr`（2.9MB 单二进制，v0.7.0）
+- `scripts/ox` —— wrapper，解决上述两个限制：
+  ```
+  ox run <name> "<命令>"    # 命令写成脚本再交给 oxmgr，绕开参数解析
+  ox list                   # CPU/RAM/HEALTH 一览
+  ox logs <name> [n]        # 日志在同一持久目录
+  ox cron <name> "<expr>" "<cmd>"
+  ```
+- heal.sh 检查 oxmgr
+
+**实测**
+```
+$ ox run demo "echo OX_WRAPPER_START; sleep 4; echo OX_WRAPPER_END"
+started demo (2)
+$ ox logs demo 5
+OX_WRAPPER_START
+OX_WRAPPER_END
+```
+
+
 ## v1.15（2026-12-03）"平台不支持 MCP"的破解：只用它的实现，不用它的协议
 
 **上一版的错**：我判定「平台不支持 MCP → MCP 全家用不了」。
