@@ -137,11 +137,21 @@ fi
 # ── 5.7 GNU parallel（2026-12-03）
 # 批量任务（76 个源并行抓）用它 + --joblog 拿 Exitval，比循环+文本日志可靠。
 # apt 包，重置会丢，缺则装。
+# 2026-12-03：apt 装在易失层，重置即丢（实测装了又消失）。改为持久层优先，
+# 首次装好后把二进制备份到 $WS/bin，以后重置直接软链回来，不必再跑 apt。
 if command -v parallel >/dev/null 2>&1; then
   ok "bin:parallel"
+elif [ -x "$WS/bin/parallel" ]; then
+  ln -sf "$WS/bin/parallel" /usr/local/bin/parallel 2>/dev/null
+  command -v parallel >/dev/null 2>&1 && need "bin:parallel(持久层恢复)" || bad "bin:parallel" "软链失败"
 else
   apt-get install -y parallel >/dev/null 2>&1
-  command -v parallel >/dev/null 2>&1 && need "bin:parallel" || bad "bin:parallel" "apt 装不上"
+  if command -v parallel >/dev/null 2>&1; then
+    cp "$(command -v parallel)" "$WS/bin/parallel" 2>/dev/null && chmod +x "$WS/bin/parallel" 2>/dev/null
+    need "bin:parallel(已备份到持久层)"
+  else
+    bad "bin:parallel" "apt 装不上"
+  fi
 fi
 
 # ── 5.8 jobd（2026-12-03）
