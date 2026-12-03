@@ -172,15 +172,24 @@ else
 fi
 
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
+# 2026-12-03 修：判据从「connect 成功」改为「ping 回 ready」——warm 期间 listen 已开，
+# connect 必成功但查询会干等到超时。boot 场景用 --fast，不阻塞会话开头。
 if python3 -c "
-import socket
+import json,socket
 s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(2)
-s.connect('/tmp/own-search.sock'); s.close()
+s.connect('/tmp/own-search.sock'); s.sendall(b'{\"cmd\":\"ping\"}\n')
+d=b''
+while not d.endswith(b'\n'):
+    c=s.recv(4096)
+    if not c: break
+    d+=c
+r=json.loads(d); s.close()
+raise SystemExit(0 if r.get('ok') and r.get('ready') else 1)
 " 2>/dev/null; then
   ok "daemon"
 else
   if [ -f "$S/daemon_up.sh" ]; then
-    bash "$S/daemon_up.sh" >/dev/null 2>&1 && need "daemon" || bad "daemon" "启动失败"
+    bash "$S/daemon_up.sh" --fast >/dev/null 2>&1 && need "daemon(暖机中)" || bad "daemon" "启动失败"
   else
     bad "daemon" "缺 daemon_up.sh"
   fi
