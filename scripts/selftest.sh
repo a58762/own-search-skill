@@ -4,6 +4,12 @@
 set -u
 cd "$(dirname "$0")/.." || exit 4
 SELF=$(pwd)
+
+# 2026-12-03：/usr/local/bin 属易失层，沙箱重置后 parallel 会消失（实测一天丢两次）。
+# selftest 可能在 heal 之外被单独调用，这里自己从持久层补一下，避免误报失败。
+if ! command -v parallel >/dev/null 2>&1 && [ -x /sandbox/workspace/bin/parallel ]; then
+  ln -sf /sandbox/workspace/bin/parallel /usr/local/bin/parallel 2>/dev/null
+fi
 PASS=0
 FAIL=0
 
@@ -225,6 +231,13 @@ t "daemon listen backlog 128" "grep -q 'srv.listen(128)' '$SELF/scripts/search_d
 t "daemon reload 在 handle 中分发" "awk '/def handle/,/def _sem_rows/' '$SELF/scripts/search_daemon.py' | grep -q 'cmd == \"reload\"'"
 t "对抗测试脚本存在" "test -f '$SELF/scripts/adversarial_test.py'"
 t "环境变量坏值不崩 import" "PUA_EMB_BATCH=abc PUA_CHUNK_SIZE=xx python3 '$SELF/scripts/local_search.py' --help >/dev/null"
+# 2026-12-03 第三轮：fuzz / 数据不变量 / 分层就绪 / rerank 结论
+t "fuzz 脚本存在" "test -f '$SELF/scripts/fuzz_pure.py'"
+t "fuzz 200 轮零崩溃" "PYTHONPATH=/opt/toolchain/pylibs timeout 120 python3 '$SELF/scripts/fuzz_pure.py' 200 >/dev/null 2>&1"
+t "数据不变量 17 项" "timeout 120 python3 '$SELF/scripts/audit_data.py' >/dev/null 2>&1"
+t "daemon 分层 ready" "grep -q 'chunk_ready' '$SELF/scripts/search_daemon.py'"
+t "rerank 喂块全文并截断 1024" "grep -q '\[:1024\]' '$SELF/scripts/local_search.py'"
+t "bench 标注样本分辨率" "grep -q '分辨率' '$SELF/scripts/bench_modes.py'"
 t "Python argv 特殊字符不丢" "bash '$SELF/scripts/_argv_test.sh' | grep -q ARGV_OK"
 t "文档记录 structured-argv 结论" "grep -q 'structured-argv' '$SELF/CHANGELOG.md'"
 # tmux 由 apt 装，重置会丢；可移植副本必须常驻
