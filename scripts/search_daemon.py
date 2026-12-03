@@ -29,6 +29,36 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import local_search as L  # noqa: E402
 
 
+def _close_inherited_locks():
+    """关闭从父进程继承来的锁文件 fd（本轮实测的真凶之一）。
+
+    2026-12-03 实证：boot.sh 用 flock 持有 .pua/u-0/.reconcile.lock，
+    bash 启动子进程时不关低号 fd，daemon 就把这把锁继承走了。
+    长活子进程 = 锁永久被占 —— 之后每次 boot.sh 对账都在 flock 处静默退出，
+    输出全 noop 看似正常，实际什么也没做（pid 490 的 fd 9 就指向该锁）。
+    """
+    try:
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                fd = int(name)
+            except ValueError:
+                continue
+            if fd <= 2:
+                continue
+            try:
+                tgt = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            if tgt.endswith(".lock") or "/.pua/" in tgt or ".reconcile" in tgt:
+                try:
+                    os.close(fd)
+                    print(f"[daemon] closed inherited fd {fd} -> {tgt}", flush=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 class Server:
     def __init__(self):
         self.model = None
@@ -42,12 +72,25 @@ class Server:
         self.cmodel = None   # chunk 向量对应的编码器（可能是 MiniLM，与主模型不同）
         self.cid2doc = {}
         self.cid2text = {}
+        # 2026-12-03 修：warm 可能耗时 10s~数分钟（fuse 盘冷缓存时实测 3 分钟）。
+        # 此前 warm 同步跑在 accept 之前，监听已开却无人 accept：
+        # 客户端 connect 成功 → recv 超时（假死）；daemon_up.sh 10s 探测必判失败
+        # → 反复拉起新实例、互相 unlink socket，日志里堆出 pid 324/566/550/482…
+        # 现在 warm 进后台线程，主循环立刻 accept；查询类命令等 ready 事件。
+        self.ready = threading.Event()
+        self._sock_id = None  # (st_dev, st_ino)：退出时校验，防止删掉新实例的 socket
 
     def warm(self):
         """预热：模型 + DB 连接 + 全部向量一次性载入内存。
         不预热的话每次查询都要从 fuse 盘读 917 条 BLOB，实测多花 900ms。"""
         import numpy as np
         self.ensure_model()
+        # 2026-12-03 实测：warm 完成后第一次 hybrid/sem 查询要 5999ms（onnx 图首次执行），
+        # 之后稳定在 184~250ms。把这笔成本放进暖机线程，用户的第一条查询就不用等。
+        try:
+            list(self.model.embed([L._query_prefix() + "warmup"]))
+        except Exception as e:
+            print(f"[daemon] warmup encode skipped: {e}", flush=True)
         self.conn = L.conn()
         rows = self.conn.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
         if rows:
@@ -106,7 +149,8 @@ class Server:
         cmd = req.get("cmd")
         self.last = time.time()
         if cmd == "ping":
-            return {"ok": True, "pid": os.getpid(), "model": L.EMB_MODEL_TAG()}
+            return {"ok": True, "pid": os.getpid(), "model": L.EMB_MODEL_TAG(),
+                    "ready": self.ready.is_set()}
         if cmd == "quit":
             threading.Thread(target=self._shutdown, daemon=True).start()
             return {"ok": True, "bye": True}
@@ -114,6 +158,9 @@ class Server:
         limit = int(req.get("limit", 10))
         if not q:
             return {"ok": False, "err": "empty query"}
+        # 暖机中收到查询：等就绪，而不是返回空结果（空结果会被当成"库里没有"）
+        if not self.ready.wait(timeout=float(os.environ.get("OWN_SEARCH_WARM_WAIT", "120"))):
+            return {"ok": False, "err": "warming"}
         try:
             return {"ok": True, "rows": self.run(cmd, q, limit)}
         except Exception as e:
@@ -137,7 +184,11 @@ class Server:
         return out
 
     def run(self, cmd, q, limit):
-        c = self.conn or L.conn()
+        if self.conn is None:
+            # 必须在主线程建连：warm 线程的连接已随暖机结束关闭，跨线程用会抛
+            # "SQLite objects created in a thread can only be used in that same thread"
+            self.conn = L.conn()
+        c = self.conn
         if cmd == "search":
             return L._do_search(c, q, limit)
         if cmd == "sem":
@@ -148,7 +199,8 @@ class Server:
                                    cid2doc=self.cid2doc, cid2text=self.cid2text)
         if cmd == "reload":
             self.__init__()
-            self.warm()
+            threading.Thread(target=self._warm_bg, daemon=True).start()
+            self.ready.wait(timeout=180)
             return {"ok": True, "reloaded": True}
         if cmd == "hybrid":
             # RRF 融合（Reciprocal Rank Fusion, K=60）：把词面与语义两路排名融合。
@@ -194,13 +246,61 @@ class Server:
 
     def _shutdown(self):
         time.sleep(0.2)
+        # 2026-12-03 修「自裁」隐蔽形态：旧实例退出时无条件 unlink(SOCK)，
+        # 若此刻新实例已 bind 同一路径，就把新实例的入口删了 —— 新实例成孤儿，
+        # 客户端全部连不上，表现为"刚重启就挂"。按 inode 校验归属再删。
         try:
-            os.unlink(SOCK)
+            st = os.stat(SOCK)
+            mine = self._sock_id
+            if mine and (st.st_dev, st.st_ino) != mine:
+                print("[daemon] socket 已属于新实例，保留不删", flush=True)
+            else:
+                os.unlink(SOCK)
         except OSError:
             pass
         os._exit(0)
 
+    def _warm_bg(self):
+        """后台暖机。异常也必须 set ready，否则查询会永久阻塞。
+        注意：warm 在子线程里建的 sqlite 连接不能给主线程用
+        （sqlite3 默认 check_same_thread=True，实测 2026-12-03 直接抛 ProgrammingError）。
+        所以暖机结束就把连接关掉置 None，由主线程按需重建并缓存。"""
+        try:
+            self.warm()
+        except Exception as e:
+            print(f"[daemon] warm failed: {e}", flush=True)
+        finally:
+            try:
+                if self.conn is not None:
+                    self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+            self.ready.set()
+
     def serve(self):
+        _close_inherited_locks()
+        # 启动侧加固（2026-12-03，依据见 CHANGELOG v1.19 的社区核对）：
+        #  a) 路径存在但不是 socket → 拒绝覆盖。unlink 一个普通文件是不可逆损失。
+        #  b) 已有活实例在监听 → 本实例直接退出，绝不 unlink 别人的 socket
+        #     （SO q/77338565：Unix 没有原子 safe-unlink；gavv.net / Tarantool 都栽在这）。
+        #  flock 单飞在 daemon_up.sh 里，这里是第二道锁，防直接 exec 本脚本的情况。
+        try:
+            import stat as _stat
+            if os.path.exists(SOCK) and not _stat.S_ISSOCK(os.stat(SOCK).st_mode):
+                print(f"[daemon] {SOCK} 存在且不是 socket，拒绝覆盖", flush=True)
+                sys.exit(1)
+        except OSError:
+            pass
+        try:
+            _p = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            _p.settimeout(1)
+            _p.connect(SOCK)
+            _p.close()
+            print("[daemon] 已有实例在监听，本实例退出（保留对方 socket）", flush=True)
+            sys.exit(0)
+        except OSError:
+            pass
         try:
             os.unlink(SOCK)
         except OSError:
@@ -209,11 +309,13 @@ class Server:
         srv.bind(SOCK)
         srv.listen(16)
         os.chmod(SOCK, 0o600)
-        print(f"[daemon] listening {SOCK} pid={os.getpid()}", flush=True)
         try:
-            self.warm()
-        except Exception as e:
-            print(f"[daemon] warm failed: {e}", flush=True)
+            _st = os.stat(SOCK)
+            self._sock_id = (_st.st_dev, _st.st_ino)
+        except OSError:
+            self._sock_id = None
+        print(f"[daemon] listening {SOCK} pid={os.getpid()}", flush=True)
+        threading.Thread(target=self._warm_bg, daemon=True).start()
 
         def idle_watch():
             while True:
