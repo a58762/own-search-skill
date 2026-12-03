@@ -21,6 +21,7 @@ set -u
 O=/sandbox/workspace/bin/oxmgr
 SCRIPT_DIR=/sandbox/workspace/.oxmgr-scripts
 LOG_DIR=${OX_LOG_DIR:-/sandbox/workspace/.own-search/oxlogs}
+HIST=${OX_HIST:-/sandbox/workspace/.own-search/ox_history.tsv}
 mkdir -p "$SCRIPT_DIR" "$LOG_DIR"
 
 case "${1:-}" in
@@ -34,11 +35,14 @@ case "${1:-}" in
     #   （strings 里能看到它确实调 sh -lc）。
     # 实测：oxmgr start --name z1 "bash -lc 'echo A1'"  ✅ 通
     #       oxmgr start --name z2 sh -c "echo A2"        ❌ unexpected argument '-c'
-    # stopped 的进程仍占名字，必须先 delete 才能同名重建
+    # 多行重定向坑：`a; b; c >> f` 的 >> 只作用于 c，必须 `{ ...; } >> f`
+    # stopped 的进程仍占名字，必须先 delete
     "$O" stop "$NAME" >/dev/null 2>&1
     "$O" delete "$NAME" >/dev/null 2>&1
-    # 首个 token 必须是可执行文件（OxMgr 会去 spawn 它），所以重定向要放进 bash -lc 内部
     "$O" start --name "$NAME" --restart on-failure "bash -c \"{ $CMD; } >> $LOG_DIR/$NAME.log 2>&1\""
+    # 2026-12-03 增强（学 huey/tmux）：OxMgr 自身不保存"提交过什么"，
+    # 沙箱重置后 daemon 状态全丢。这里自己写一份持久历史，重启后仍可追溯。
+    printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$NAME" "$CMD" >> "$HIST"
     ;;
   cron)
     NAME=${2:?需要名字}
@@ -51,6 +55,9 @@ case "${1:-}" in
   status) "$O" list 2>/dev/null | grep -E "^\| *[0-9]+ *\| *$2 " || echo "无此进程" ;;
   logs)  L=$(basename "$2"); tail -n "${3:-20}" "$LOG_DIR/$L.log" 2>/dev/null || echo "无日志" ;;
   stop)  "$O" stop "${2:?需要名字}" ;;
+  hist)  # 持久任务历史（OxMgr 自身不存，重启后靠这个追溯）
+    if [ -f "$HIST" ]; then tail -n "${2:-20}" "$HIST"; else echo "无历史"; fi ;;
+  clean) rm -f "$LOG_DIR"/*.log; echo "日志已清（历史保留）" ;;
   *)
     sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
     exit 4 ;;
