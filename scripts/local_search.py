@@ -263,6 +263,23 @@ def _migrate(c):
     """)
     c.commit()
 
+def _envint(name, default, lo=None, hi=None):
+    """读整数环境变量：非法值回退默认并夹紧范围。
+
+    2026-12-03：原来各处直接 int(os.environ.get(...))，用户设 PUA_EMB_BATCH=abc
+    会让整个模块在 import 阶段抛 ValueError —— daemon 起不来，看起来像"服务挂了"。
+    """
+    try:
+        v = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        v = default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
 FULL_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -277,25 +294,41 @@ FULL_HEADERS = {
 }
 
 
-def get(url, timeout=20, retries=2):
+def get(url, timeout=20, retries=2, budget=None):
     """三级降级取内容，依据 2026-12-02 对 20 个"不可达"源做的根因诊断：
       1) urllib + 简单 UA（多数站够用，最省）
       2) urllib + 完整浏览器头（Accept-Language / Sec-Fetch-* —— canaltech 靠这级通过）
       3) curl_cffi impersonate=chrome（模拟 TLS/JA3 指纹 —— techpoint、arXiv cs.LG 靠这级通过）
-    社区共识（英/俄/日一致）：403 先怀疑指纹而非 IP，"别把代理当万能药"。"""
+    社区共识（英/俄/日一致）：403 先怀疑指纹而非 IP，"别把代理当万能药"。
+
+    2026-12-03 加 budget（整次调用的总预算，单位秒）：
+    最坏耗时是 (retries+1) × 3 阶段 × timeout，默认参数下 3×3×20 ≈ 180s，
+    实测 cmd_map 对不可达站点三次 get 会无声卡满 45s+。budget 给交互式命令一个硬上限，
+    默认 None 保持索引路径的旧行为（那里需要耐心重试）。
+    """
+    t0 = time.time()
+
+    def _to():
+        if budget is None:
+            return timeout
+        left = budget - (time.time() - t0)
+        if left <= 0.5:
+            raise TimeoutError(f"总预算 {budget}s 用尽：{url}")
+        return max(1, min(timeout, left))
+
     last = None
     for attempt in range(retries + 1):
         for stage in (1, 2, 3):
             try:
                 if stage == 3:
                     from curl_cffi import requests as creq
-                    r = creq.get(url, impersonate="chrome", timeout=timeout)
+                    r = creq.get(url, impersonate="chrome", timeout=_to())
                     if r.status_code >= 400:
                         raise RuntimeError(f"HTTP {r.status_code}")
                     return r.content
                 hdrs = {"User-Agent": UA} if stage == 1 else dict(FULL_HEADERS)
                 req = urllib.request.Request(url, headers=hdrs)
-                with urllib.request.urlopen(req, timeout=timeout) as r:
+                with urllib.request.urlopen(req, timeout=_to()) as r:
                     return r.read()
             except Exception as e:
                 last = e
@@ -514,7 +547,6 @@ def cmd_index(args):
             try:
                 c.execute("INSERT OR IGNORE INTO docs(source,title,url,body,ts) VALUES(?,?,?,?,?)",
                           (name, r["title"][:300], r["url"], r["body"][:4000], r["ts"]))
-                if c.total_changes: pass
                 new += c.execute("SELECT changes()").fetchone()[0]
             except Exception:
                 pass
@@ -675,8 +707,8 @@ def _pick(cmd, q, limit, local_fn):
 #   size=300 → R@1 0.700 | 450 → 0.500 | 600 → 0.433 | 800 → 0.300
 # 与社区通用的 450-500 不同，因为本语料是新闻/博客（信息密度高、段落短），
 # 大块会把多个主题合并，反而稀释。社区推荐值面向长技术手册。
-CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "300"))
-CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "60"))
+CHUNK_SIZE = _envint("PUA_CHUNK_SIZE", 300, 100, 2000)
+CHUNK_OVERLAP = _envint("PUA_CHUNK_OVERLAP", 60, 0, 500)
 
 
 def split_chunks(text, size=None, overlap=None):
@@ -752,7 +784,7 @@ def cmd_chunk_embed(args):
         print("所有块已有向量"); return 0
     m = _model()
     dp = _doc_prefix()
-    BATCH = int(os.environ.get("PUA_EMB_BATCH", "4"))
+    BATCH = _envint("PUA_EMB_BATCH", 4, 1, 64)
     FLUSH = 256
     pending = []
     ok_n = failed = done = 0
@@ -796,201 +828,6 @@ def cmd_chunk_embed(args):
         print("有失败项：检查 onnxruntime 与模型文件（bash scripts/deps.sh）", file=sys.stderr)
         return 1
     return 0
-
-
-def _do_search(c, q, limit):
-    terms = [w for w in q.split() if w]
-    safe = " AND ".join('"' + w.replace('"', '""') + '"' for w in terms) if terms else '""'
-    sql = """SELECT d.title,d.url,d.source,d.ts,bm25(docs_fts) AS rank
-             FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
-             WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?"""
-    try:
-        raw = c.execute(sql, (safe, limit)).fetchall()
-    except sqlite3.OperationalError:
-        raw = []
-    if not raw:
-        raw = c.execute("""SELECT title,url,source,ts,-1.0 FROM docs
-                           WHERE title LIKE ? OR body LIKE ? LIMIT ?""",
-                        (f"%{q}%", f"%{q}%", limit)).fetchall()
-    return [{"title": t, "url": u, "source": s_, "ts": ts or "", "score": float(rk)}
-            for t, u, s_, ts, rk in raw]
-
-
-def _do_sem(c, q, limit, model=None):
-    rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
-    if not rows:
-        return []
-    m = model or _model()
-    qv = list(m.embed([_query_prefix() + q]))[0]
-    top = _cosine_top(qv, rows, limit)
-    out = []
-    for doc_id, sim in top:
-        d = c.execute("SELECT title,url,source,ts FROM docs WHERE id=?", (doc_id,)).fetchone()
-        if d:
-            out.append({"title": d[0], "url": d[1], "source": d[2], "ts": d[3] or "", "score": float(sim)})
-    return out
-
-
-def _do_hybrid(c, q, limit, model=None, K=60):
-    terms = [w for w in q.split() if w]
-    safe = " AND ".join('"' + w.replace('"', '""') + '"' for w in terms) if terms else '""'
-    try:
-        bm = c.execute("""SELECT d.id FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
-                          WHERE docs_fts MATCH ? ORDER BY bm25(docs_fts) LIMIT 30""", (safe,)).fetchall()
-    except sqlite3.OperationalError:
-        bm = []
-    bm_ids = [r[0] for r in bm]
-    vec_rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
-    sem_ids = []
-    if vec_rows:
-        m = model or _model()
-        qv = list(m.embed([_query_prefix() + q]))[0]
-        sem_ids = [d for d, _ in _cosine_top(qv, vec_rows, 30)]
-    score = {}
-    for rank, i in enumerate(bm_ids):
-        score[i] = score.get(i, 0) + 1.0 / (K + rank + 1)
-    for rank, i in enumerate(sem_ids):
-        score[i] = score.get(i, 0) + 1.0 / (K + rank + 1)
-    ranked = sorted(score.items(), key=lambda x: -x[1])[:limit]
-    out = []
-    for doc_id, sc in ranked:
-        d = c.execute("SELECT title,url,source,ts FROM docs WHERE id=?", (doc_id,)).fetchone()
-        if d:
-            out.append({"title": d[0], "url": d[1], "source": d[2], "ts": d[3] or "", "score": float(sc)})
-    return out
-
-
-# ───────────────────────── daemon 客户端（有就用，没有就本地算）─────────────────────────
-SOCK = os.environ.get("OWN_SEARCH_SOCK", "/tmp/own-search.sock")
-
-
-def _daemon(cmd, q, limit):
-    """向常驻服务发一条请求；任何异常都返回 None 让调用方降级到本地。"""
-    try:
-        import socket
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(3.0)
-        s.connect(SOCK)
-        s.sendall(json.dumps({"cmd": cmd, "q": q, "limit": limit}).encode() + b"\n")
-        buf = b""
-        while not buf.endswith(b"\n"):
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-        s.close()
-        r = json.loads(buf)
-        return r if r.get("ok") else None
-    except Exception:
-        return None
-
-
-def _pick(cmd, q, limit, local_fn):
-    """优先 daemon；未启动则本地执行（首次慢，但结果一致）。"""
-    r = _daemon(cmd, q, limit)
-    if r:
-        return r["rows"]
-    return local_fn()
-
-
-
-# ───────────────────────── 分块（chunking）─────────────────────────
-# 依据（2026 社区共识）：
-#   · 块太小丢上下文：FloTorch 2026 实测 43 token 的碎片端到端准确率仅 54%
-#   · 块太大稀释相关性：整篇 1200 字压成一个向量，细节被淹没
-#   · overlap 取 10–20%：Firecrawl 建议 500 token 块配 50–100 token 重叠
-# 本实现按段落优先切（保住语义完整），段落超长才滑窗；过短碎片（<50 字）丢弃。
-# 块大小经实测扫描确定（chunk_sweep.py，150 篇/30 query）：
-#   size=300 → R@1 0.700 | 450 → 0.500 | 600 → 0.433 | 800 → 0.300
-# 与社区通用的 450-500 不同，因为本语料是新闻/博客（信息密度高、段落短），
-# 大块会把多个主题合并，反而稀释。社区推荐值面向长技术手册。
-CHUNK_SIZE = int(os.environ.get("PUA_CHUNK_SIZE", "300"))
-CHUNK_OVERLAP = int(os.environ.get("PUA_CHUNK_OVERLAP", "60"))
-
-
-def split_chunks(text, size=None, overlap=None):
-    size = size or CHUNK_SIZE
-    overlap = overlap if overlap is not None else CHUNK_OVERLAP
-    text = (text or "").strip()
-    if not text:
-        return []
-    if len(text) <= size:
-        return [text]
-    paras = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip()]
-    out, cur = [], ""
-    step = max(1, size - overlap)
-    for para in paras:
-        if len(para) > size:
-            if cur:
-                out.append(cur); cur = ""
-            for i in range(0, len(para), step):
-                out.append(para[i:i + size])
-                if i + size >= len(para):
-                    break
-        elif len(cur) + len(para) + 2 <= size:
-            cur = (cur + "\n\n" + para) if cur else para
-        else:
-            if cur:
-                out.append(cur)
-            cur = para
-    if cur:
-        out.append(cur)
-    return [c for c in out if len(c) >= 50]
-
-
-def cmd_chunk_embed(args):
-    """给 chunks 生成向量（幂等，只处理没有向量的块）"""
-    import numpy as np
-    c = conn()
-    lim = getattr(args, "limit", 0) or 0
-    sql = """SELECT k.id, k.text FROM chunks k
-             WHERE NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.chunk_id=k.id)"""
-    if lim:
-        sql += f" LIMIT {int(lim)}"
-    todo = c.execute(sql).fetchall()
-    if not todo:
-        print("所有块已有向量"); return 0
-    m = _model()
-    dp = _doc_prefix()
-    BATCH = int(os.environ.get("PUA_EMB_BATCH", "8"))
-    done = 0
-    ok_n = failed = 0
-    t0 = time.time()
-    for s0 in range(0, len(todo), BATCH):
-        part = todo[s0:s0 + BATCH]
-        texts = [dp + t for _, t in part]
-        try:
-            vecs = list(m.embed(texts))
-        except Exception:
-            vecs = []
-            for one in texts:
-                try:
-                    vecs.append(list(m.embed([one]))[0])
-                except Exception:
-                    vecs.append(None)
-        for (cid, _), v in zip(part, vecs):
-            if v is None:
-                failed += 1
-                continue
-            ok_n += 1
-            a = np.array(v, dtype="float32")
-            c.execute("INSERT OR REPLACE INTO chunk_vectors(chunk_id,dim,vec,model) VALUES(?,?,?,?)",
-                      (cid, len(a), a.tobytes(), EMB_MODEL_TAG()))
-        # 每 20 批才 commit：fuse 盘上每条 3KB BLOB 单独提交太贵（实测慢 6 倍）
-        if (s0 // BATCH) % 20 == 19:
-            c.commit()
-        done += len(part)
-        if done % (BATCH * 10) == 0 or done >= len(todo):
-            el = time.time() - t0
-            print(f"  进度 {done}/{len(todo)}  {el:.0f}s  ({el/max(1,done)*1000:.0f}ms/块)", flush=True)
-    c.commit()
-    print(f"已生成块向量 {ok_n} 条" + (f"（失败 {failed}）" if failed else ""))
-    if failed:
-        print("有失败项：多半是 onnxruntime 缺失或模型加载失败，先跑 setup_models.sh / 检查依赖", file=sys.stderr)
-        return 1
-    return 0
-
-
 def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=200,
                   cid2doc=None, cid2text=None):
     """chunk 级语义检索 → 按 doc 聚合（取最高块分），并回带命中片段。
@@ -1211,7 +1048,7 @@ class _GemmaWrapper:
         # 实测（脚本内手动 pad 到等长后）batch=4 与 batch=1 结果余弦 1.0000，
         # 吞吐 106ms/块 vs 135ms/块。此前"必须 batch=1"是 tokenizer padding 配置错导致的误判。
         return iter(qwen3_emb.embed(list(texts),
-                                    batch=int(os.environ.get("PUA_EMB_BATCH", "4"))))
+                                    batch=_envint("PUA_EMB_BATCH", 4, 1, 64)))
 
 
 class _HarrierWrapper:
@@ -1230,7 +1067,7 @@ class _HarrierWrapper:
         os.environ["QWEN3_POOL"] = "last"
         os.environ["QWEN3_PAD"] = "left"
         os.environ.pop("QWEN3_NOPAD", None)
-        return iter(qwen3_emb.embed(list(texts), batch=int(os.environ.get("PUA_EMB_BATCH", "8"))))
+        return iter(qwen3_emb.embed(list(texts), batch=_envint("PUA_EMB_BATCH", 8, 1, 64)))
 
 
 def _is_gemma():
@@ -1286,7 +1123,7 @@ def cmd_embed(args):
     if not todo:
         print("所有文档已有向量"); return 0
     m = _model()
-    BATCH = int(os.environ.get("PUA_EMB_BATCH", "50"))
+    BATCH = _envint("PUA_EMB_BATCH", 50, 1, 256)
     done = 0
     for s in range(0, len(todo), BATCH):
         chunk = todo[s:s+BATCH]
@@ -1348,6 +1185,31 @@ def cmd_hybrid(args):
         print(f"   {r['url']}")
     return 0
 
+def _links(html, base):
+    """从 HTML 提取同域链接（绝对化、去锚点、去静态资源、去重）。
+
+    2026-12-03 pyflakes 报 `undefined name '_links'`：cmd_crawl 与 cmd_map 都在用它，
+    但这函数从来不存在 —— 说明 crawl / map 两条命令此前从未被真正跑过一次
+    （selftest 只做字符串断言，自欺了）。此处补实现并纳入 e2e 断言。
+    """
+    from urllib.parse import urljoin, urlparse
+    bs = urlparse(base)
+    out, seen = [], set()
+    for m in re.finditer(r"""href=["']([^"'#>]+)""", html or "", re.I):
+        u = urljoin(base, m.group(1).strip())
+        p = urlparse(u)
+        if p.scheme not in ("http", "https") or p.netloc != bs.netloc:
+            continue
+        if re.search(r"\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?|ttf|zip|gz|pdf|mp4|xml)"
+                     r"(?:$|\?)", p.path, re.I):
+            continue
+        u = u.split("#")[0]
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
 def cmd_crawl(args):
     """BFS 抓同域页面并入库（替代 Firecrawl 的 crawl）"""
     from urllib.parse import urlparse
@@ -1389,23 +1251,29 @@ def cmd_map(args):
     """列出站点可抓的 URL：优先 sitemap.xml，退化到首页链接"""
     base = args.url.rstrip("/")
     urls = []
+    t0 = time.time()  # 整个 map 的总预算上限 30s，而不是每个请求各 15/20s 累加
     for cand in (base + "/sitemap.xml", base + "/sitemap_index.xml"):
+        print(f"[try] {cand}", flush=True)
         try:
-            raw = get(cand, timeout=15).decode("utf-8", "ignore")
+            # 2026-12-03：sitemap 大概率不存在，用短预算快速放弃，
+            # 别把 timeout×重试×3阶段 白白耗完（旧版实测卡满 45s+ 且零输出）
+            raw = get(cand, timeout=8, retries=0, budget=max(1.0, 22 - (time.time() - t0))).decode("utf-8", "ignore")
             locs = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", raw)
             if locs:
                 urls = locs[: args.limit]
                 print(f"[sitemap] {cand} → {len(locs)} 个 URL")
                 break
-        except Exception:
+        except Exception as e:
+            print(f"[miss] {cand}: {type(e).__name__}", flush=True)
             continue
     if not urls:
+        print(f"[try] 首页 {base}", flush=True)
         try:
-            html = get(base, timeout=15).decode("utf-8", "ignore")
+            html = get(base, timeout=12, retries=0, budget=max(1.0, 30 - (time.time() - t0))).decode("utf-8", "ignore")
             urls = _links(html, base)[: args.limit]
             print(f"[首页链接] {len(urls)} 个 URL")
         except Exception as e:
-            print(f"失败: {e}"); return 1
+            print(f"失败: {type(e).__name__}: {e}"); return 1
     for u in urls: print(u)
     return 0
 
@@ -1442,6 +1310,10 @@ def main():
     ce = sub.add_parser("chunk-embed"); ce.add_argument("--limit", type=int, default=0); ce.set_defaults(f=cmd_chunk_embed)
     hy = sub.add_parser("hybrid"); hy.add_argument("query"); hy.add_argument("--limit", type=int, default=10); hy.set_defaults(f=cmd_hybrid)
     a = ap.parse_args()
+    # 统一夹紧 limit：SQLite 的 LIMIT -1 表示"无上限"，一次吐回全库；
+    # chunk-embed 的 --limit 0 有单独语义（0=全部待办），不要动它。
+    if hasattr(a, "limit") and a.f.__name__ != "cmd_chunk_embed":
+        a.limit = max(1, min(int(a.limit), 200))
     return a.f(a)
 
 if __name__ == "__main__":
