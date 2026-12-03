@@ -24,6 +24,8 @@ import time
 
 SOCK = os.environ.get("OWN_SEARCH_SOCK", "/tmp/own-search.sock")
 IDLE_TIMEOUT = int(os.environ.get("OWN_SEARCH_IDLE", "1800"))
+# 单请求上限 1MB：实测 10MB 查询会把 4GB 容器打 OOM（dmesg 有 anon-rss 3.5GB 记录）
+MAX_REQ_BYTES = int(os.environ.get("OWN_SEARCH_MAX_REQ", str(1 << 20)))
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import local_search as L  # noqa: E402
@@ -154,10 +156,31 @@ class Server:
         if cmd == "quit":
             threading.Thread(target=self._shutdown, daemon=True).start()
             return {"ok": True, "bye": True}
+        if cmd == "reload":
+            # 2026-12-03 修：reload 原先写在 run() 里，而 handle() 在分发到 run() 之前
+            # 就因 q 为空返回 "empty query" —— 这条命令从来没有生效过。
+            # 另外 __init__ 会清空 _sock_id，重载后退出就分不清 socket 归属，先存后还。
+            _sid = self._sock_id
+            self.__init__()
+            self._sock_id = _sid
+            threading.Thread(target=self._warm_bg, daemon=True).start()
+            self.ready.wait(timeout=180)
+            return {"ok": True, "reloaded": True, "ready": self.ready.is_set()}
         q = (req.get("q") or "").strip()
-        limit = int(req.get("limit", 10))
+        # 2026-12-03 对抗测试（adversarial_test.py）实测三件事，全在这里兜住：
+        #  1) 10MB 查询 → FTS5 对超长短语展开导致 anon-rss 3.6GB，触发全局 OOM，
+        #     dmesg 明确记录 "Killed process python3 ... anon-rss:3589312kB"；
+        #  2) limit=-1 在 SQLite 里是"无上限"，会一次吐回全库；
+        #  3) limit 传 "abc" 会 ValueError。
+        if len(q) > 2000:
+            return {"ok": False, "err": f"query too long: {len(q)} > 2000"}
         if not q:
             return {"ok": False, "err": "empty query"}
+        try:
+            limit = int(req.get("limit", 10))
+        except (TypeError, ValueError):
+            limit = 10
+        limit = max(1, min(limit, 100))
         # 暖机中收到查询：等就绪，而不是返回空结果（空结果会被当成"库里没有"）
         if not self.ready.wait(timeout=float(os.environ.get("OWN_SEARCH_WARM_WAIT", "120"))):
             return {"ok": False, "err": "warming"}
@@ -197,11 +220,6 @@ class Server:
             return L._do_sem_chunk(c, q, limit, model=self._chunk_model(),
                                    mat=self.cmat, cids=self.cids, meta=self.meta,
                                    cid2doc=self.cid2doc, cid2text=self.cid2text)
-        if cmd == "reload":
-            self.__init__()
-            threading.Thread(target=self._warm_bg, daemon=True).start()
-            self.ready.wait(timeout=180)
-            return {"ok": True, "reloaded": True}
         if cmd == "hybrid":
             # RRF 融合（Reciprocal Rank Fusion, K=60）：把词面与语义两路排名融合。
             # 踩坑记录：这段代码曾被误插进 _chunk_model() 的 return 之后，
@@ -307,7 +325,7 @@ class Server:
             pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(SOCK)
-        srv.listen(16)
+        srv.listen(128)  # 原来是 16：对抗测试里 20 个并发就溢出，2 个连接被拒
         os.chmod(SOCK, 0o600)
         try:
             _st = os.stat(SOCK)
@@ -325,26 +343,59 @@ class Server:
                     self._shutdown()
         threading.Thread(target=idle_watch, daemon=True).start()
 
-        while True:
-            conn, _ = srv.accept()
+        # 2026-12-03 读写分离（对抗测试 A1 换来）：
+        #   旧：单线程串行 accept+recv+handle。一个半开连接（连上不发数据）
+        #       就能把整个服务锁死；仅把 recv 超时设 30s 也只是让所有人陪它等 30s。
+        #   新：每个连接一个读线程；真正的 handle 交给唯一 worker 串行执行。
+        #       串行是必须的 —— sqlite 连接绑定创建它的线程，不能跨线程用。
+        import queue
+        jobs = queue.Queue(maxsize=128)
+
+        def _worker():
+            while True:
+                conn, data = jobs.get()
+                try:
+                    resp = self.handle(json.loads(data.decode()))
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode())
+                except Exception as e:
+                    try:
+                        conn.sendall((json.dumps({"ok": False, "err": str(e)[:200]}) + "\n").encode())
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        def _read(conn):
             try:
+                conn.settimeout(30)
                 data = b""
                 while not data.endswith(b"\n"):
                     chunk = conn.recv(65536)
                     if not chunk:
                         break
                     data += chunk
+                    if len(data) > MAX_REQ_BYTES:
+                        conn.sendall(b'{"ok": false, "err": "request too large"}\n')
+                        conn.close()
+                        return
                 if not data.strip():
-                    continue
-                resp = self.handle(json.loads(data.decode()))
-                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode())
-            except Exception as e:
+                    conn.close()
+                    return
+                jobs.put((conn, data))
+            except Exception:
                 try:
-                    conn.sendall((json.dumps({"ok": False, "err": str(e)[:200]}) + "\n").encode())
+                    conn.close()
                 except Exception:
                     pass
-            finally:
-                conn.close()
+
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=_read, args=(conn,), daemon=True).start()
 
 
 if __name__ == "__main__":
