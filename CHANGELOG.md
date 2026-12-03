@@ -2,6 +2,118 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.17（2026-12-03）补齐 35 个候选 + 找到 OxMgr 参数 bug 的社区解法
+
+**用户质疑**：「16 年软件应该不止这点」——上一版只列 12 个，确实不全。
+
+### 完整候选表（35 个，按 star 或首发时间）
+
+**A. 进程管理器／监督器**
+
+| 项目 | Stars | 语言 | 首发 | 状态 |
+|---|---|---|---|---|
+| pm2 | 43344 | JS | 2013 | 活跃 |
+| roadrunner | 8524 | Go | 2018 | 活跃 |
+| **Argus** | 3603 | **Rust** | 2023 | **2026-12 活跃** |
+| modd | 2969 | Go | 2016 | 2026-06 |
+| foreman | 6153 | Ruby | 2012 | 维护 |
+| **overmind** | — | **Go** | 2019 | **跑在 tmux 上** |
+| hivemind | — | Go | 2020 | 极简 Procfile |
+| honcho | — | Python | 2013 | foreman 的 Python 版 |
+| goreman | — | Go | 2014 | foreman 的 Go 版 |
+| **s6** | 998 | C | 2014 | ✅ 已是本沙箱 PID 1 |
+| finit | 878 | C | 2012 | 2026-11 活跃 |
+| supervisor | — | Python | 2004 | 维护模式 |
+| monit | — | C | 2003 | 活跃 |
+| daemontools | — | C | 1997 | 经典 |
+| runit | — | C | 2004 | 活跃 |
+| circus | — | Python | 2013 | 低活跃 |
+| **OxMgr** | — | **Rust** | 2026 | ✅ 已落地 |
+| **process-compose** | — | **Go** | 2022 | **v1.122.0，有 TUI+REST** |
+| exo | 417 | Go | 2019 | 2022 停更 |
+| procodile | 610 | Ruby | 2014 | 2021 停更 |
+| pmdaemon | 180 | Rust | 2025 | 新 |
+| agent-supervisor | 79 | Rust | 2026 | 新 |
+| servicrab | 20 | Rust | 2026 | 新 |
+| resurrector | 15 | Go | 2026 | 新 |
+
+**B. 任务队列／调度**
+
+| 项目 | Stars | 语言 | 依赖 |
+|---|---|---|---|
+| xxl-job | 30694 | Java | — |
+| taipy | 19464 | Python | — |
+| dolphinscheduler | 14579 | Java | — |
+| **asynq** | 13859 | Go | Redis |
+| **rq** | 10714 | Python | Redis |
+| healthchecks | 10576 | Python | — |
+| agenda | 9719 | JS | MongoDB |
+| resque | 9464 | Ruby | Redis |
+| flower | 7245 | Python | Redis（RQ 监控） |
+| **huey** | 6072 | Python | **SQLite 即可** ← 沙箱最适配 |
+| pgqueuer | 1559 | Python | Postgres |
+
+**C. 终端复用**
+
+| 项目 | 首发 | 状态 |
+|---|---|---|
+| tmux | 2007 | ✅ 已持久化 |
+| screen | 1987 | 维护 |
+| zellij | 2019 | 活跃 |
+
+**D. 任务运行器**
+
+| 项目 | 类型 |
+|---|---|
+| GNU parallel | 批处理 + joblog |
+| just | 命令运行器 |
+| task (Taskfile) | YAML 任务 |
+
+### OxMgr 参数 bug 的正规解法（查证过程）
+
+**根因**：这是 Rust `clap` 库的经典问题——
+[clap-rs/clap#1538](https://github.com/clap-rs/clap/issues/1538)「**TrailingVarArg doesn't work without `--`**」。
+OxMgr 用 clap 但没开 `trailing_var_arg`，所以 `-` 开头的参数会被它自己吃掉。
+
+**OxMgr 自己的 issue #97（已 closed）**：「Support structured command arguments (command + args)」——上游已意识到这问题。
+
+**社区标准解法（实测有效）**：把**整条命令包成一个参数**，OxMgr 内部用 `sh -lc` 解析。
+
+```bash
+# ✅ 通：整串为一个参数
+oxmgr start --name z1 "bash -lc 'echo A1'"
+# ❌ 不通：-c 被 OxMgr 吃掉
+oxmgr start --name z2 sh -c "echo A2"
+```
+
+### 落地时连踩 4 个坑（全记录）
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | `unexpected argument '-c'` | clap 未开 trailing_var_arg | 整串包成一个参数 |
+| 2 | `failed to spawn >>` | 首个 token 必须是可执行文件 | 重定向放进 `bash -c` 内部 |
+| 3 | 日志只有最后一行 | `a; b; c >> f` 的 `>>` **只作用于 c** | 用 `{ a; b; c; } >> f` |
+| 4 | `duplicate process name` | stopped 状态的进程仍占名字 | 先 `oxmgr delete` |
+
+第 3 条是 shell 基本功，我犯了低级错误——`;` 分隔的多条命令，重定向只作用于最后一条。
+
+**最终 wrapper（`scripts/ox`）**
+```
+ox run <name> "<命令>"   # 内部：bash -c "{ 命令; } >> 日志 2>&1"
+ox list                  # CPU/RAM/HEALTH
+ox logs <name> [n]
+```
+
+实测：
+```
+$ ox run demo5 "echo L1; echo L2; echo L3"
+$ cat .own-search/oxlogs/demo5.log
+L1
+L2
+L3
+```
+
+
 ## v1.16（2026-12-03）2010–2026 进程管理选型：跑了 4 个，落地 2 个
 
 **方法**：多语种搜（英/日/德）+ 官方 release 查证 + 实机跑通 + `strings` 逆向。
