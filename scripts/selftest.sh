@@ -140,7 +140,9 @@ t "SQLite busy_timeout ≥ 5000" "python3 -c \"
 import sys; sys.path.insert(0,'$SELF/scripts')
 from local_search import conn
 assert conn().execute('PRAGMA busy_timeout').fetchone()[0]>=5000\""
-t "get() 带抖动退避（random）" "grep -A26 'def get(url' '$SELF/scripts/local_search.py' | grep -q 'random.uniform'"
+# 2026-12-03 修断言：原用 grep -A26 固定窗口，get() 的 docstring 一加长就误报失败。
+# 改成按函数体范围界定（awk 从 def get( 到 def get_cond），不再依赖行数。
+t "get() 带抖动退避（random）" "awk '/^def get\\(/,/^def get_cond/' '$SELF/scripts/local_search.py' | grep -q 'random.uniform'"
 t "bench_sqlite.py 存在" "test -f '$SELF/scripts/bench_sqlite.py'"
 t "bench_ort_threads.py 存在" "test -f '$SELF/scripts/bench_ort_threads.py'"
 t "pylibs 持久包含 curl_cffi" "test -f /sandbox/workspace/toolchain-config/pylibs.tar.gz"
@@ -214,6 +216,15 @@ t "safe.py 有 killpid 模式" "grep -q 'killpid' '$SELF/scripts/safe.py'"
 t "safe.py 系统目录 --force 闸门" "grep -q 'SYS_EXE_DIRS' '$SELF/scripts/safe.py'"
 t "safe.py 内置 sleep infinity 保护" "grep -q 'sleep infinity' '$SELF/scripts/safe.py'"
 t "safe_selftest 存在" "test -f '$SELF/scripts/safe_selftest.py'"
+# 2026-12-03 对抗/静态检查固化（对应本轮修的 9 个真 bug）
+t "无重复定义（check_no_dup）" "python3 '$SELF/scripts/check_no_dup.py' '$SELF/scripts/local_search.py' '$SELF/scripts/search_daemon.py' >/dev/null"
+t "local_search._links 已实现" "grep -q '^def _links' '$SELF/scripts/local_search.py'"
+t "get() 有总预算参数 budget" "grep -q 'def get(url, timeout=20, retries=2, budget=None)' '$SELF/scripts/local_search.py'"
+t "daemon 单请求上限 MAX_REQ_BYTES" "grep -q 'MAX_REQ_BYTES' '$SELF/scripts/search_daemon.py'"
+t "daemon listen backlog 128" "grep -q 'srv.listen(128)' '$SELF/scripts/search_daemon.py'"
+t "daemon reload 在 handle 中分发" "awk '/def handle/,/def _sem_rows/' '$SELF/scripts/search_daemon.py' | grep -q 'cmd == \"reload\"'"
+t "对抗测试脚本存在" "test -f '$SELF/scripts/adversarial_test.py'"
+t "环境变量坏值不崩 import" "PUA_EMB_BATCH=abc PUA_CHUNK_SIZE=xx python3 '$SELF/scripts/local_search.py' --help >/dev/null"
 t "Python argv 特殊字符不丢" "bash '$SELF/scripts/_argv_test.sh' | grep -q ARGV_OK"
 t "文档记录 structured-argv 结论" "grep -q 'structured-argv' '$SELF/CHANGELOG.md'"
 # tmux 由 apt 装，重置会丢；可移植副本必须常驻
