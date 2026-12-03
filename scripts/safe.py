@@ -161,6 +161,10 @@ def do_txwait(name, sec, log):
                 return 0
         except FileNotFoundError:
             pass
+        except OSError:
+            # 2026-12-03 实测：fuse 盘读日志偶发 "OSError: [Errno 5] Input/output error"，
+            # 原实现直接崩，把「任务在跑」误报成「工具坏了」。重试即可。
+            pass
         time.sleep(1)
     print(f"超时 {sec}s")
     return 1
