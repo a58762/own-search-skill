@@ -2,6 +2,83 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.18（2026-12-03）逐个实测选型：OxMgr 胜出，并做了三项增强
+
+**方法**：不再看文档，把候选真的装上跑，用同一任务横向对比。
+
+### 一、逐个实测结果
+
+| 工具 | 版本 | 体积 | 实测结论 |
+|---|---|---|---|
+| tmux | 3.5a | 1.1MB | ✅ 可用，但提交 410ms（每次 fork server） |
+| OxMgr | 0.7.0 | 2.9MB | ✅ **提交 18ms，daemon 3.9MB** |
+| jobd（JobManager） | 0.1 | — | ✅ 提交 78–168ms，daemon 18.9MB |
+| hivemind | 1.1.0 | 1.2MB | ⚠️ 彩色日志好，但**一个退出全停**，定位是开发环境 |
+| overmind | 2.5.1 | 1.8MB | 未完成（下载超时） |
+| process-compose | 1.124.0 | 15.8MB | ⚠️ TUI+REST 强，但 `up` 前台阻塞，非守护 |
+| GNU parallel | 20240222 | — | ✅ `--joblog` 出 Exitval |
+| s6 | — | — | ✅ 已是 PID 1 |
+
+### 二、关键数字（3 轮取稳定值）
+
+**提交往返耗时**（同一任务 `sleep 20`）：
+
+| 工具 | 第1轮 | 第2轮 | 第3轮 |
+|---|---|---|---|
+| **OxMgr** | **18ms** | **19ms** | **18ms** |
+| jobd | 78ms | 125ms | 168ms |
+| tmux | 410ms | 410ms | 434ms |
+
+**OxMgr 比 tmux 快 23 倍。**
+
+**常驻内存**：
+| 进程 | RSS |
+|---|---|
+| **oxmgr daemon** | **3.9MB** |
+| jobd (python3) | 18.9MB |
+
+**OxMgr 省 4.8 倍。**（这也验证了它官方宣称的「~4MB daemon memory」）
+
+### 三、为什么 OxMgr 快
+
+逆向看：它是**daemon + 瘦 CLI** 架构（`strings` 可见 IPC、`daemon.key`）。
+CLI 只做「连 daemon → 发请求 → 打印」，不做任何实活。
+tmux 每次 `new-session` 要 fork 整个 server；jobd 要起 Python 解释器。
+
+### 四、三项增强（集各家之长）
+
+OxMgr 虽快，但有两个缺口，都补上了：
+
+| 缺口 | 来自哪家 | 增强做法 |
+|---|---|---|
+| **不保存"提交过什么"**，重置后全丢 | huey 的持久队列、tmux 的日志 | `ox_history.tsv` 持久记录（时间/名字/命令），`ox hist` 可查 |
+| 日志写 `/root` 非持久层 | tmux/overmind 的日志习惯 | wrapper 让脚本自己写 `$LOG_DIR`（持久层） |
+| `a; b; c >> f` 只有 c 被重定向 | — | 用 `{ ...; } >> f` 包裹（自己的低级错误） |
+
+### 五、最终方案
+
+```
+ox run <name> "<命令>"   # 18ms 提交 + 持久历史 + 持久日志
+ox list                  # CPU/RAM/HEALTH
+ox logs <name> [n]
+ox hist [n]              # ← 新增：跨重启可查
+ox clean                 # 清日志保留历史
+```
+
+实测：
+```
+$ ox run h1 "echo HIST_TEST"
+$ ox hist 5
+2026-12-03 03:49:24	h1	echo HIST_TEST
+```
+
+### 六、边界（诚实说）
+
+- **overmind 没测完**（下载超时），但它的卖点是「跑在 tmux 上」——tmux 本身已 410ms，不认为它能更快。
+- **process-compose 的 REST API 没深入测**，它的价值在多进程编排（依赖图），与我「单个长任务」的场景不完全重合。
+- **OxMgr 的 TUI（`ox ui`）没测**，需要 PTY，沙箱里跑不了真终端。
+
+
 ## v1.17（2026-12-03）补齐 35 个候选 + 找到 OxMgr 参数 bug 的社区解法
 
 **用户质疑**：「16 年软件应该不止这点」——上一版只列 12 个，确实不全。
