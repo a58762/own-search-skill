@@ -92,11 +92,21 @@ def main():
         if a == "--mode" and i + 1 < len(args):
             mode = args[i + 1]; i += 2; continue
         if a == "--limit" and i + 1 < len(args):
-            limit = int(args[i + 1]); i += 2; continue
+            try:
+                limit = int(args[i + 1])
+            except ValueError:
+                print(f"--limit 需要整数，收到 {args[i + 1]!r}", file=sys.stderr)
+                return 4
+            i += 2
+            continue
         q.append(a); i += 1
     query = " ".join(q).strip()
     if not query:
         print("查询为空", file=sys.stderr); return 4
+    if len(query) > 2000:
+        # 超长查询会走 FTS5 的超长短语展开（实测 10MB 输入把 4GB 容器 OOM）
+        print(f"查询过长（{len(query)} 字符 > 2000），请缩短", file=sys.stderr)
+        return 4
     try:
         r = call({"cmd": MODE.get(mode, "hybrid"), "q": query, "limit": limit})
     except Exception:
