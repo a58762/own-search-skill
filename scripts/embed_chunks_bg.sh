@@ -9,6 +9,6 @@ mkdir -p "$(dirname "$LOG")"
 
 bash "$S/scripts/deps.sh" >/dev/null 2>&1 || true
 
-cd "$S"
+cd "$S" || { echo "cd $S 失败" >&2; exit 1; }
 setsid nohup python3 -u scripts/local_search.py chunk-embed >> "$LOG" 2>&1 &
 echo "started -> $LOG"
