@@ -208,6 +208,12 @@ t "tmux 里 wrapper 可用" "bash '$SELF/scripts/_tx_test.sh'"
 # 2026-12-02：结构化 argv 不经过 shell，特殊字符不丢
 t "safe.py 存在" "test -f '$SELF/scripts/safe.py'"
 t "safe.py kill 不自杀" "python3 '$SELF/scripts/safe.py' kill 'zzz_nomatch' 2>&1 | grep -q '已排除自身'"
+# 2026-12-03：ps 无参曾直接 IndexError；系统目录闸门与 killpid 是本轮新增能力
+t "safe.py ps 无参不崩" "python3 '$SELF/scripts/safe.py' ps >/dev/null 2>&1"
+t "safe.py 有 killpid 模式" "grep -q 'killpid' '$SELF/scripts/safe.py'"
+t "safe.py 系统目录 --force 闸门" "grep -q 'SYS_EXE_DIRS' '$SELF/scripts/safe.py'"
+t "safe.py 内置 sleep infinity 保护" "grep -q 'sleep infinity' '$SELF/scripts/safe.py'"
+t "safe_selftest 存在" "test -f '$SELF/scripts/safe_selftest.py'"
 t "Python argv 特殊字符不丢" "bash '$SELF/scripts/_argv_test.sh' | grep -q ARGV_OK"
 t "文档记录 structured-argv 结论" "grep -q 'structured-argv' '$SELF/CHANGELOG.md'"
 # tmux 由 apt 装，重置会丢；可移植副本必须常驻
