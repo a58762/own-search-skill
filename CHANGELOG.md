@@ -2,6 +2,68 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.21（2026-12-03）换对抗视角再扫一遍：13 个真 bug，其中 3 个从未被发现
+
+**用户要求**：「还不够全吧，加载技能看看还有没有 bug。」
+
+上一轮只测了「设计好的路径」。这一轮换四种视角：静态分析（pyflakes / shellcheck / AST 重复定义）、畸形输入、并发、生命周期。结果找到 13 个，全部修复并加断言。
+
+### 一、静态分析抓到的（4 个，都是「沉默型」）
+
+| # | 问题 | 后果 | 证据 |
+|---|---|---|---|
+| 1 | `local_search._links` **从未定义** | `crawl` 与 `map` 两条命令运行即 NameError | pyflakes: `undefined name '_links'`（1381/1405 行） |
+| 2 | `cmd_chunk_embed` **被定义两次**，后一份是旧版 | 优化版（executemany 批量写）被静默覆盖，等于没做 | AST 比对两份实现不同；隔离实测：修前 ~2.1 块/s，修后 **8.7–9.6 块/s（约 4.2×）** |
+| 3 | 另有 6 个函数完全重复 + `SOCK` / `CHUNK_SIZE` / `CHUNK_OVERLAP` 常量重复 | 改一处不生效的隐患 | AST 全量扫描 |
+| 4 | `embed_chunks_bg.sh` 的 `cd` 未检查 | cd 失败后会在错误目录跑 chunk-embed | shellcheck SC2164（唯一 warning，已清零） |
+
+> 教训：`selftest.sh` 只做字符串断言，`crawl`/`map` 从未被真正执行过一次 —— 这是「测试自欺」的新形态。已补 `check_no_dup.py` 做 AST 级重复定义检查。
+
+### 二、对抗输入抓到的（4 个）
+
+| # | 输入 | 修前行为 | 修后 |
+|---|---|---|---|
+| 5 | 客户端连上不发数据（半开连接） | 单线程 `recv` 无超时 → **整个服务永久锁死** | 每连接一个读线程 + 唯一 worker 串行处理（sqlite 连接绑定线程，不能跨线程） |
+| 6 | 10MB 查询 | **OOM killer 杀掉 daemon**，dmesg: `anon-rss:3589312kB`，连带杀掉别的 python3 | 请求体上限 1MB（`MAX_REQ_BYTES`），查询上限 2000 字符 |
+| 7 | `limit=-1` / `limit="abc"` | -1 在 SQLite 是「无上限」一次吐全库；"abc" 直接 ValueError | daemon 侧 `max(1,min(limit,100))`，CLI 侧 1..200，非整数给明确报错 |
+| 8 | 并发 20 客户端 | 只成功 18 个（`listen(16)` backlog 溢出） | `listen(128)`，实测 20/20 通过 |
+
+### 三、生命周期与协议抓到的（3 个）
+
+| # | 问题 | 后果 | 修法 |
+|---|---|---|---|
+| 9 | `reload` 命令**从未生效** | `handle()` 里「空查询」检查在命令分发之前，reload 永远返回 `empty query` | 把 reload 提到 q 检查之前处理；`__init__` 会清空 `_sock_id`，先存后还 |
+| 10 | `get()` 无总预算 | 最坏耗时 `(retries+1)×3 阶段×timeout`；`map` 对不可达站点无声卡 45s+，三次调用可到 6 分钟 | 新增 `budget` 参数（交互式命令传总预算），`map` 总预算 30s 且有 `[try]/[miss]` 进度 |
+| 11 | `txwait` 读 fuse 日志遇 `OSError: EIO` 直接崩 | 把「任务在跑」误报成「工具坏了」（本轮实测复现两次） | 捕获 OSError 重试 |
+
+### 四、健壮性与环境（2 个）
+
+| # | 问题 | 修法 |
+|---|---|---|
+| 12 | 所有 `int(os.environ.get(...))` 无保护 | 新增 `_envint(name, default, lo, hi)`：坏值回退默认并夹紧；实测 `PUA_EMB_BATCH=abc` 不再崩 import |
+| 13 | GNU parallel 装在易失层，重置即丢（heal 报「已修复」后仍找不到） | heal 改为持久层优先：首次装好备份到 `$WS/bin`，之后软链恢复 |
+
+另外修了一个测试自身缺陷：`selftest.sh` 用 `grep -A26` 固定行数窗口，`get()` 的 docstring 一加长就误报失败（本轮实际发生）。改成 `awk '/^def get\(/,/^def get_cond/'` 按函数体界定。
+
+### 五、本轮数字
+
+| 测试 | 结果 |
+|---|---|
+| `selftest.sh` | **173 / 173**（新增 10 项：无重复定义、_links、budget、MAX_REQ、backlog、reload 分发、对抗脚本、坏环境变量等） |
+| `adversarial_test.py` | **9 / 9**（畸形 JSON / 深嵌套 / 缺字段 / 并发 20 / 10MB / 半开连接） |
+| `e2e_test.py` | **13 / 13**（323s，回归通过） |
+| `safe_selftest.py` | **9 / 9** |
+| pyflakes（全目录） | 0 个 undefined / 0 个 redefinition（只剩 unused） |
+| shellcheck `-S warning` | **0 warning** |
+| DB `PRAGMA quick_check` | **ok**（40.4s，WAL 已 checkpoint 为 0） |
+| chunk-embed 吞吐（隔离副本，补 400 块） | **8.7–9.6 块/s**（全量 42587 块约 1.3 小时；旧版按 2.1 块/s 要 5.6 小时） |
+
+### 六、边界（仍未覆盖）
+
+- `index` / `crawl` / `dedup` / `chunk-index` 是写库命令，本轮只做静态检查与隔离副本实测，没有在真库上跑（避免不可逆改动）。
+- `crawl` 的 `depth>1` 递归、大站 sitemap index 的递归展开，仍未实测。
+- 10MB 请求现在是「拒绝」，不是「流式处理」——设计上不打算支持超长查询。
+
 ## v1.20（2026-12-03）全量体检 + 「命令自裁」根治 + 多语种核对
 
 **用户要求**：「测试一下现在多强，穷尽所有方法测试，顺便解决命令自裁 bug，深度多语言多语种搜索国外社区，反复核对测试。」
