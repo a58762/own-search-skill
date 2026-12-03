@@ -158,6 +158,19 @@ else
   bad "jobd 源码" "缺 .third_party/mcp_background_job"
 fi
 
+# ── 5.9 OxMgr（2026-12-03）
+# Rust 单二进制进程管理器：CPU/RAM/HEALTH 监控、restart policy、内置 CronScheduler。
+# 数据目录必须在非 fuse 盘（fuse 的 chmod 无效，恒 777，它会拒绝自己的 IPC key）。
+if [ -x "$WS/bin/oxmgr" ]; then
+  if "$WS/bin/oxmgr" --version >/dev/null 2>&1; then
+    ok "bin:oxmgr($("$WS/bin/oxmgr" --version 2>/dev/null|head -1))"
+  else
+    bad "bin:oxmgr" "无法运行"
+  fi
+else
+  bad "bin:oxmgr" "缺失" "重新下载 v0.7.0 x86_64-unknown-linux-gnu.tar.gz 到 $WS/bin/"
+fi
+
 # ── 6. daemon（踩坑：daemon 进程重置后消失，查询退化为冷启动 20s+）
 if python3 -c "
 import socket
