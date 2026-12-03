@@ -241,6 +241,8 @@ t "ox hist 持久历史可用" "bash '$SELF/scripts/ox' run zz_hist 'echo H' >/d
 t "process-compose 可用" "/sandbox/workspace/bin/process-compose version 2>&1 | grep -q 'Version:'"
 t "hivemind 可用" "/sandbox/workspace/bin/hivemind --help 2>&1 | grep -q Hivemind"
 t "文档含实测对比数字" "grep -q '18ms' '$SELF/CHANGELOG.md'"
+t "文档已纠正 process-compose 结论" "grep -q 'detached' '$SELF/CHANGELOG.md'"
+t "process-compose 支持 -D" "/sandbox/workspace/bin/process-compose up --help 2>&1 | grep -q 'detached'"
 
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
