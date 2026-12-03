@@ -226,6 +226,13 @@ t "js.py 存在" "test -f '$SELF/scripts/js.py'"
 t "JobManager 源码在持久层" "test -d /sandbox/workspace/.third_party/mcp_background_job/src/mcp_background_job"
 t "jobd 端到端（提交→状态→输出）" "bash '$SELF/scripts/_jobd_test.sh' | grep -q JOBD_TEST_PASS"
 
+echo "=== 17. OxMgr 进程管理器（v1.16）==="
+t "oxmgr 二进制可用" "/sandbox/workspace/bin/oxmgr --version >/dev/null 2>&1"
+t "ox wrapper 存在" "test -x '$SELF/scripts/ox'"
+t "ox wrapper 能起任务并留日志" "bash '$SELF/scripts/ox' run zz_ox 'echo OX_SELFTEST_OK' >/dev/null 2>&1; sleep 4; grep -qa OX_SELFTEST_OK /sandbox/workspace/.own-search/oxlogs/zz_ox.log"
+t "s6 是 PID 1" "ps -p 1 -o comm= 2>/dev/null | grep -q s6"
+t "文档含 2010-2026 选型表" "grep -q 'OxMgr.*2026.*Rust' '$SELF/CHANGELOG.md'"
+
 echo "-----------------------------------"
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
