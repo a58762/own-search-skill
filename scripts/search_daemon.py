@@ -79,14 +79,17 @@ class Server:
         # 客户端 connect 成功 → recv 超时（假死）；daemon_up.sh 10s 探测必判失败
         # → 反复拉起新实例、互相 unlink socket，日志里堆出 pid 324/566/550/482…
         # 现在 warm 进后台线程，主循环立刻 accept；查询类命令等 ready 事件。
-        self.ready = threading.Event()
+        self.ready = threading.Event()       # doc 级（search/sem/hybrid）可用
+        self.chunk_ready = threading.Event()  # 块级（chunk/rerank）可用，比 ready 晚约 9s
         self._sock_id = None  # (st_dev, st_ino)：退出时校验，防止删掉新实例的 socket
 
     def warm(self):
         """预热：模型 + DB 连接 + 全部向量一次性载入内存。
         不预热的话每次查询都要从 fuse 盘读 917 条 BLOB，实测多花 900ms。"""
         import numpy as np
+        _t0 = time.time()
         self.ensure_model()
+        print(f"[warm] model ready {time.time()-_t0:.1f}s", flush=True)
         # 2026-12-03 实测：warm 完成后第一次 hybrid/sem 查询要 5999ms（onnx 图首次执行），
         # 之后稳定在 184~250ms。把这笔成本放进暖机线程，用户的第一条查询就不用等。
         try:
@@ -94,7 +97,9 @@ class Server:
         except Exception as e:
             print(f"[daemon] warmup encode skipped: {e}", flush=True)
         self.conn = L.conn()
+        _t1 = time.time()
         rows = self.conn.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
+        print(f"[warm] doc vectors {len(rows)} {time.time()-_t1:.1f}s", flush=True)
         if rows:
             dim = rows[0][2]
             self.mat = np.zeros((len(rows), dim), dtype="float32")
@@ -105,9 +110,14 @@ class Server:
         for doc_id, t, u, s_, ts in self.conn.execute(
                 "SELECT id, title, url, source, ts FROM docs").fetchall():
             self.meta[doc_id] = (t, u, s_, ts or "")
+        # 2026-12-03 分层就绪：doc 级此时已可用（实测 0.5s），块向量还要再读 8.8s。
+        # 让普通搜索先服务，chunk 查询自己等 chunk_ready。
+        self.ready.set()
         # chunk 向量也常驻（5892 块 × 384 维 ≈ 9MB，内存完全够）
         try:
+            _t2 = time.time()
             cv = self.conn.execute("SELECT chunk_id, vec, dim FROM chunk_vectors").fetchall()
+            print(f"[warm] chunk vectors {len(cv)} {time.time()-_t2:.1f}s", flush=True)
             if cv:
                 d2 = cv[0][2]
                 self.cmat = np.zeros((len(cv), d2), dtype="float32")
@@ -141,6 +151,7 @@ class Server:
         except Exception as e:
             print(f"[daemon] chunk warm skipped: {e}", flush=True)
         print(f"[daemon] warmed: {len(self.ids)} vectors, {len(self.meta)} docs", flush=True)
+        self.chunk_ready.set()
 
     def ensure_model(self):
         if self.model is None:
@@ -152,7 +163,8 @@ class Server:
         self.last = time.time()
         if cmd == "ping":
             return {"ok": True, "pid": os.getpid(), "model": L.EMB_MODEL_TAG(),
-                    "ready": self.ready.is_set()}
+                    "ready": self.ready.is_set(),
+                    "chunk_ready": self.chunk_ready.is_set()}
         if cmd == "quit":
             threading.Thread(target=self._shutdown, daemon=True).start()
             return {"ok": True, "bye": True}
@@ -182,7 +194,8 @@ class Server:
             limit = 10
         limit = max(1, min(limit, 100))
         # 暖机中收到查询：等就绪，而不是返回空结果（空结果会被当成"库里没有"）
-        if not self.ready.wait(timeout=float(os.environ.get("OWN_SEARCH_WARM_WAIT", "120"))):
+        wait_ev = self.chunk_ready if cmd in ("sem_chunk", "chunk") else self.ready
+        if not wait_ev.wait(timeout=float(os.environ.get("OWN_SEARCH_WARM_WAIT", "120"))):
             return {"ok": False, "err": "warming"}
         try:
             return {"ok": True, "rows": self.run(cmd, q, limit)}
@@ -295,6 +308,7 @@ class Server:
                 pass
             self.conn = None
             self.ready.set()
+            self.chunk_ready.set()
 
     def serve(self):
         _close_inherited_locks()
@@ -350,6 +364,9 @@ class Server:
         #       串行是必须的 —— sqlite 连接绑定创建它的线程，不能跨线程用。
         import queue
         jobs = queue.Queue(maxsize=128)
+        # 2026-12-03：每连接一线程必须配上上限——否则 1 万个半包连接=1 万个线程，
+        # 内存/调度直接爆掉（比原来的单线程锁死更糟）。128 与 listen backlog 一致。
+        slots = threading.BoundedSemaphore(256)
 
         def _worker():
             while True:
@@ -372,7 +389,8 @@ class Server:
 
         def _read(conn):
             try:
-                conn.settimeout(30)
+                # 10s 足够本地 unix socket 发完任何请求；半开连接最多占槽 10s 就回收
+                conn.settimeout(10)
                 data = b""
                 while not data.endswith(b"\n"):
                     chunk = conn.recv(65536)
@@ -392,9 +410,18 @@ class Server:
                     conn.close()
                 except Exception:
                     pass
+            finally:
+                slots.release()
 
         while True:
             conn, _ = srv.accept()
+            if not slots.acquire(blocking=False):
+                # 并发读线程已满：直接关掉新连接，保住服务本体
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
             threading.Thread(target=_read, args=(conn,), daemon=True).start()
 
 
