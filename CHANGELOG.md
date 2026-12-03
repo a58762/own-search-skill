@@ -2,6 +2,68 @@
 
 本技能自 pua-pro v5.12 拆分而来（2026-11-26）。以下是检索能力的完整演进史。
 
+## v1.19（2026-12-03）纠正：上一版三个"不可用"结论里，两个是我不查文档
+
+**用户批评**：「出问题查国外社区吗？穷极加载 PUA 技能，要想一切方法用，是你设置不对没搜到。」
+
+批评成立。我上一版对 process-compose / tmux / hivemind 都只测了默认行为就下结论。
+
+### 逐条复核
+
+**① process-compose「前台阻塞」—— 我错了**
+
+查 `up --help` 第一屏就有：
+```
+-D, --detached        run process-compose in detached mode
+    --detached-with-tui
+    --no-server
+    --detach-on-success
+```
+实测 `up -D -t=false -p 18081`：
+- **0.401s 返回**
+- `process-compose -p 18081 list` 能看到 p1/p2 都在跑
+
+**结论：完全支持后台。上一版是我没查 help。**
+
+**② tmux「410ms」—— 不是我配置问题，是真实速度**
+
+我怀疑是 server 冷启动，做了对照：
+```
+$ tmux start-server          # 预热
+$ tmux new-session -d ...    # 第1次 371ms
+                              # 第2次 577ms
+                              # 第3次 611ms
+```
+**预热后依然 371–611ms。** tmux 每次 `new-session` 的真实开销就在这。
+（OxMgr 18ms 是 daemon 常驻 + 瘦 CLI，架构不同。）
+
+**③ hivemind「一停全停」—— 是设计，不是缺陷**
+
+README 自己写：「Hivemind is a process manager for Procfile-based applications」，
+标题就是「The mind to rule processes of your **development** environment」。
+开发环境要的是「一起起、一起停」，这是它的目标场景。
+**结论：不是配置问题，是定位不同。我不该把它放进候选对比表。**
+
+### ④ 又一次 pkill -f 自杀（第 5 次）
+
+`pkill -f "process-compose"` 再次把执行它的 shell 一起杀了（exit -1）。
+**第 5 次了。** 已经在 anti-patterns 里写过 4 次，说明「记在文件里」还不够，
+必须**养成条件反射**：想要 kill 就先想 safe.py。
+
+### 修正后的对比表
+
+| 工具 | 提交/启动 | 后台支持 | 定位 |
+|---|---|---|---|
+| **OxMgr** | **18ms** | ✅ daemon | 单任务守护，最快 |
+| **process-compose** | **0.4s** | ✅ `-D` | 多进程编排（YAML + REST + 依赖图） |
+| tmux | 410ms | ✅ 天然 | 交互式会话 |
+| hivemind | — | ❌（设计如此） | 开发环境 |
+| s6 | — | ✅ | 常驻服务 |
+
+**所以 process-compose 是可用且强大的**——只是它的使用方式是「写 YAML 定义一组进程」，
+不是「动态提交单个任务」。两个场景，两个工具。
+
+
 ## v1.18（2026-12-03）逐个实测选型：OxMgr 胜出，并做了三项增强
 
 **方法**：不再看文档，把候选真的装上跑，用同一任务横向对比。
