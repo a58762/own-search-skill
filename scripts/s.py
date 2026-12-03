@@ -23,11 +23,12 @@ MODE = {"hybrid": "hybrid", "sem": "sem", "bm25": "search", "search": "search", 
 
 
 def _autostart():
-    """daemon 不在时自动拉起。
-    为什么必须这么做：daemon 有闲置超时（默认 1800s），闲置后自己退出；
-    用户隔一段时间再查就会撞上"daemon 未启动"，体验等于每次冷启动 20 秒。
-    客户端负责兜底，用户不该知道 daemon 的存在。
-    只在连接失败时才会走到这里，正常查询零额外开销。"""
+    """daemon 不在时自动拉起，并等到真正 ready。
+
+    2026-12-03 修：原判据是「connect 成功即就绪」，但 warm 期间 socket 已 listen、
+    主循环尚未 accept —— connect 必然成功、查询却干等到超时（用户看到 30s 卡顿）。
+    现改为 ping 回 ready:true 才算就绪；warm 冷缓存实测可到 180s，故等 240s。
+    """
     import subprocess
     import time
     up = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daemon_up.sh")
@@ -35,17 +36,13 @@ def _autostart():
         return False
     subprocess.Popen(["bash", up], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
-    # 等 socket 出现（预热 42587 块大约 40-70 秒，这里给足 90 秒）
-    for _ in range(180):
-        if os.path.exists(SOCK):
-            try:
-                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                probe.settimeout(1.0)
-                probe.connect(SOCK)
-                probe.close()
+    for _ in range(480):
+        try:
+            r = call({"cmd": "ping"}, 2.0, autostart=False)
+            if r.get("ok") and r.get("ready"):
                 return True
-            except Exception:
-                pass
+        except Exception:
+            pass
         time.sleep(0.5)
     return False
 
@@ -80,7 +77,8 @@ def main():
     if "--status" in args:
         try:
             r = call({"cmd": "ping"}, 2.0, autostart=False)
-            print(f"daemon 运行中 pid={r.get('pid')} model={r.get('model')}")
+            st = "ready" if r.get("ready") else "warming"
+            print(f"daemon 运行中 pid={r.get('pid')} model={r.get('model')} state={st}")
             return 0
         except Exception:
             print("daemon 未启动。运行：bash scripts/daemon_up.sh")
