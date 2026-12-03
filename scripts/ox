@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# ox —— OxMgr 的安全包装器（2026-12-03）
+#
+# 为什么需要它（都是实测踩出来的）：
+#   1. oxmgr 0.7.0 的参数解析会把 `-` 开头的参数当成自己的（`--` 也挡不住），
+#      所以 `oxmgr start ... bash -c "..."`、`... bash -lc "..."` 全部报 unexpected argument。
+#      → 本 wrapper 把命令写成脚本文件再交给 oxmgr，绕开参数解析。
+#   2. oxmgr 默认日志在 /root/.local/share/oxmgr/logs/，属非持久层，重置即丢。
+#      → 本 wrapper 让脚本自己把输出追加到 $OX_LOG_DIR（持久层）。
+#   3. workspace 是 fuse 盘，chmod 无效（恒为 777），oxmgr 会因此拒绝自己的 IPC key。
+#      → 数据目录只能用默认 /root（不持久但无所谓，只存进程状态）。
+#
+# 用法：
+#   ox run <name> "<shell 命令>"     # 起一个受管进程（命令原样交给 bash -lc）
+#   ox list                          # 看所有受管进程（含 CPU/RAM/HEALTH）
+#   ox status <name>
+#   ox logs <name> [n]               # 读我们自己的日志
+#   ox stop <name>
+#   ox cron <name> "<cron 表达式>" "<shell 命令>"   # 定时任务（沙箱无 cron，这是唯一办法）
+set -u
+O=/sandbox/workspace/bin/oxmgr
+SCRIPT_DIR=/sandbox/workspace/.oxmgr-scripts
+LOG_DIR=${OX_LOG_DIR:-/sandbox/workspace/.own-search/oxlogs}
+mkdir -p "$SCRIPT_DIR" "$LOG_DIR"
+
+case "${1:-}" in
+  run)
+    NAME=${2:?需要名字}
+    CMD=${3:?需要命令}
+    S="$SCRIPT_DIR/$NAME.sh"
+    cat > "$S" <<EOS
+#!/bin/bash
+exec > >(tee -a "$LOG_DIR/$NAME.log") 2>&1
+$CMD
+EOS
+    chmod +x "$S"
+    "$O" stop "$NAME" >/dev/null 2>&1
+    "$O" start --name "$NAME" --restart on-failure "$S"
+    ;;
+  cron)
+    NAME=${2:?需要名字}
+    EXPR=${3:?需要 cron 表达式}
+    CMD=${4:?需要命令}
+    "$O" start --name "$NAME" --schedule "$EXPR" /bin/bash -c "$CMD" 2>/dev/null \
+      || echo "（oxmgr 的 --schedule 参数解析受限，见 BACKLOG）"
+    ;;
+  list)  "$O" list ;;
+  status) "$O" list 2>/dev/null | grep -E "^\| *[0-9]+ *\| *$2 " || echo "无此进程" ;;
+  logs)  L=$(basename "$2"); tail -n "${3:-20}" "$LOG_DIR/$L.log" 2>/dev/null || echo "无日志" ;;
+  stop)  "$O" stop "${2:?需要名字}" ;;
+  *)
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    exit 4 ;;
+esac
