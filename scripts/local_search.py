@@ -431,6 +431,8 @@ def _ls(tag):
     """去掉命名空间前缀，只留本地标签名（{http://purl.org/rss/1.0/}item → item）。
     踩过的坑：RDF(RSS 1.0) 的 item 带默认命名空间，用 root.iter("item") 一条都找不到，
     会把可用源误判成"解析 0 条 / 不可用"。Slashdot 就是这样被误杀了一轮。"""
+    if not isinstance(tag, str):
+        return ""
     return tag.rsplit("}", 1)[-1]
 
 
@@ -451,10 +453,30 @@ def _child_attr(it, names, attr):
 
 
 def parse_rss(raw):
-    """兼容三种方言：Atom(<feed><entry>)、RSS 2.0(<rss><channel><item>)、RDF/RSS 1.0(<rdf:RDF><item>)。"""
+    """兼容三种方言：Atom(<feed><entry>)、RSS 2.0(<rss><channel><item>)、RDF/RSS 1.0(<rdf:RDF><item>)。
+
+    2026-12-03 fuzz（fuzz_pure.py）暴露两个崩点，这里一并兜住：
+      a) `<?xml encoding="GBK"?>` → ElementTree 抛 ValueError: multi-byte encodings are not supported
+         （原代码只捕 ET.ParseError，异常直接逃逸，该源当天永久失败）；
+      b) 非 UTF-8 字节流 → UnicodeDecodeError；且 str 输入带 encoding 声明也会被 ET 拒绝。
+    做法：先剥掉 XML 声明，再按 utf-8 → gb18030 → replace 解码，最后把「任何异常」都当解析失败。
+    """
     out = []
-    try: root = ET.fromstring(raw)
-    except ET.ParseError: return out
+    if isinstance(raw, bytes):
+        raw = re.sub(rb"<\?xml[^>]*\?>", b"", raw, count=1)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                text = raw.decode("gb18030")
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", "replace")
+    else:
+        text = re.sub(r"<\?xml[^>]*\?>", "", raw or "", count=1)
+    try:
+        root = ET.fromstring(text)
+    except Exception:
+        return out
     items = [e for e in root.iter() if _ls(e.tag) in ("entry", "item")]
     for it in items:
         t = _child_text(it, ("title",))
@@ -469,9 +491,16 @@ def parse_api(name, raw):
     """按数据结构判断，不靠源名硬编码——加新源时不必再改这里。
     Algolia/HN 返回 {"hits":[...]}；Qiita 返回 [...]；
     rss2json 返回 {"status":"ok","items":[...]}。"""
-    d = json.loads(raw)
+    # 2026-12-03 fuzz：非 UTF-8 响应 → UnicodeDecodeError；错误页 HTML → JSONDecodeError；
+    # "items": null → TypeError。三种都直接返回空，交给上层记源失败。
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        d = json.loads(raw)
+    except Exception:
+        return []
     out = []
-    if isinstance(d, dict) and "items" in d:
+    if isinstance(d, dict) and isinstance(d.get("items"), list):
         # rss2json.com：由它的服务器代抓原 RSS，返回 JSON，国内可直连。
         # 用途：GFW 在 TCP 层阻断的站（The Hacker News / BleepingComputer / Heise），
         # 原站握手根本连不上，但对社区来说内容一直在通过这类代理流通。
@@ -482,8 +511,8 @@ def parse_api(name, raw):
                         "url": it.get("link") or "",
                         "body": re.sub(r"<[^>]+>", " ", body).strip()[:8000],
                         "ts": it.get("pubDate", "")})
-    elif isinstance(d, dict) and "hits" in d:
-        for h in d.get("hits", []):
+    elif isinstance(d, dict) and isinstance(d.get("hits"), list):
+        for h in d.get("hits"):
             out.append({"title": h.get("title") or "",
                         "url": h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}",
                         "body": (h.get("story_text") or "")[:2000],
@@ -888,14 +917,21 @@ def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=
             row2 = c.execute("SELECT text FROM chunks WHERE id=?", (cid,)).fetchone()
             frag = row2[0] if row2 else ""
         out.append({"title": t, "url": u, "source": src, "ts": ts or "",
-                    "score": sc, "snippet": (frag or "")[:180]})
+                    "score": sc, "snippet": (frag or "")[:180],
+                    # 2026-12-03：rerank 需要完整块文本。之前只喂 180 字 snippet，
+                    # cross-encoder 常看不到答案所在句，导致重排反而把正确项挤下去。
+                    "_full": frag or ""})
     return out
 
 
 
-# ───────────────────────── 重排（可选）─────────────────────────
-# 实测（30 query，top-20 重排）：R@1 0.467 → 0.533（+14%），延迟 166ms → 762ms（4.6 倍）。
-# 所以做成开关而不是默认开——要"最准的第一条"才值得付这个代价。
+# ───────────────────────── 重排（可选，默认关）─────────────────────────
+# 2026-12-03 用 100 条 query（分辨率 ±0.010）重测，旧结论（"R@1 0.467→0.533 +14%"，
+# MiniLM 时代的 doc 级）已不适用：
+#   chunk(不重排) R@1 0.720 → 重排 10 候选 0.650 → 重排 50 候选 0.580
+# 候选越多越差，说明 bge-reranker 在本多语种语料上与相关性判断不一致（净负面）。
+# 结论：保持开关、默认关闭；不要拿它当"提升精度"宣传。
+# 社区同向：top-3 精度已 >0.75 时 rerank 收益本来就很小（Mudassir Khan, 2026-07）。
 RERANK_DIR = os.environ.get("PUA_RERANK_DIR", "/sandbox/workspace/models/bge-reranker")
 
 
@@ -949,12 +985,18 @@ def _apply_rerank(q, rows, topn=20):
     head, tail = rows[:topn], rows[topn:]
     try:
         rr = _Reranker.get()
-        passages = [(r.get("snippet") or r.get("title") or "") for r in head]
+        # 社区一致做法（sentence-transformers / 各 rerank 指南）：喂块全文，但截断到 ~1024，
+        # 否则 cross-encoder 的注意力是二次复杂度，长块拖慢且稀释信号。
+        passages = [(r.get("_full") or r.get("snippet") or r.get("title") or "")[:1024] for r in head]
         sc = rr.score(q, passages)
         order = sorted(range(len(head)), key=lambda i: -sc[i])
         new_head = [dict(head[idx], score=float(sc[idx])) for idx in order]
     except Exception:
+        for r in rows:
+            r.pop("_full", None)
         return rows
+    for r in rows:
+        r.pop("_full", None)
     return new_head + tail
 
 def cmd_sem_chunk(args):
