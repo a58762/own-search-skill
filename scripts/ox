@@ -27,15 +27,18 @@ case "${1:-}" in
   run)
     NAME=${2:?需要名字}
     CMD=${3:?需要命令}
-    S="$SCRIPT_DIR/$NAME.sh"
-    cat > "$S" <<EOS
-#!/bin/bash
-exec > >(tee -a "$LOG_DIR/$NAME.log") 2>&1
-$CMD
-EOS
-    chmod +x "$S"
+    # 2026-12-03 查证：这是 clap 的经典问题（clap-rs/clap#1538
+    #   "TrailingVarArg doesn't work without --"），OxMgr 没开 trailing_var_arg，
+    #   所以 `-` 开头的参数会被它自己吃掉。
+    # 社区标准解法：把整条命令**包成一个参数**，让 OxMgr 内部用 sh -lc 解析
+    #   （strings 里能看到它确实调 sh -lc）。
+    # 实测：oxmgr start --name z1 "bash -lc 'echo A1'"  ✅ 通
+    #       oxmgr start --name z2 sh -c "echo A2"        ❌ unexpected argument '-c'
+    # stopped 的进程仍占名字，必须先 delete 才能同名重建
     "$O" stop "$NAME" >/dev/null 2>&1
-    "$O" start --name "$NAME" --restart on-failure "$S"
+    "$O" delete "$NAME" >/dev/null 2>&1
+    # 首个 token 必须是可执行文件（OxMgr 会去 spawn 它），所以重定向要放进 bash -lc 内部
+    "$O" start --name "$NAME" --restart on-failure "bash -c \"{ $CMD; } >> $LOG_DIR/$NAME.log 2>&1\""
     ;;
   cron)
     NAME=${2:?需要名字}
