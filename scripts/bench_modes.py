@@ -27,7 +27,9 @@ def main():
     docs = [rows[i] for i in idx]
     gold = [d[0] for d in docs]
     queries = [pick_sentence(d[2], d[1]) for d in docs]
-    print(f"query {len(queries)} 条（种子 42，与 chunk_bench 同口径）\n")
+    # 2026-12-03：小样本噪声必须显式标出来——30 条时 1 条差异就是 ±0.033，
+    # 之前拿 0.733 vs 0.767 当"rerank 退化"其实在噪声内。
+    print(f"query {len(queries)} 条（种子 42）  分辨率：1 条 = ±{1/len(queries):.3f}\n", flush=True)
 
     # 统一走 local_search 的实现，保证与线上一致
     modes = {
@@ -40,7 +42,26 @@ def main():
 
     url2id = dict(c.execute("SELECT url,id FROM docs").fetchall())
 
+    ONLY = os.environ.get("BENCH_ONLY", "")
+    # 预加载块向量与映射：原来每条 query 都从 DB 重读 42587 条（5s/q 全耗在这），
+    # 测的是检索质量，不该把加载成本算进去。这也让 100 条 query 的评测变得可行。
+    import numpy as _np
+    _cv = c.execute("SELECT chunk_id, vec, dim FROM chunk_vectors").fetchall()
+    _dim = _cv[0][2] if _cv else 768
+    _mat = _np.zeros((len(_cv), _dim), dtype="float32")
+    _cids = []
+    for _i, (_cid, _blob, __) in enumerate(_cv):
+        _mat[_i] = _np.frombuffer(_blob, dtype="float32")
+        _cids.append(_cid)
+    _cid2doc = dict(c.execute("SELECT id, doc_id FROM chunks").fetchall())
+    _cid2text = dict(c.execute("SELECT id, text FROM chunks").fetchall())
+    _meta = {i: (t, u, s_, ts) for i, t, u, s_, ts in
+             c.execute("SELECT id, title, url, source, ts FROM docs").fetchall()}
+    _kw = dict(mat=_mat, cids=_cids, cid2doc=_cid2doc, cid2text=_cid2text, meta=_meta)
+
     def run(label, fn):
+        if ONLY and not any(x in label for x in ONLY.split(",")):
+            return
         t0 = time.time()
         r1 = r5 = 0
         for qi, q in enumerate(queries):
@@ -56,11 +77,13 @@ def main():
             if gold[qi] in ids[:5]:
                 r5 += 1
         el = (time.time() - t0) / max(1, len(queries)) * 1000
-        print(f"{label:<18}R@1={r1/len(queries):.3f}  R@5={r5/len(queries):.3f}  {el:.0f}ms/q")
+        print(f"{label:<18}R@1={r1/len(queries):.3f}  R@5={r5/len(queries):.3f}  {el:.0f}ms/q", flush=True)
 
     run("bm25(doc)", lambda q: L._do_search(c, q, 10))
-    run("chunk(语义)", lambda q: L._do_sem_chunk(c, q, 10))
-    run("chunk+rerank", lambda q: L._apply_rerank(q, L._do_sem_chunk(c, q, 10)))
+    run("chunk(语义)", lambda q: L._do_sem_chunk(c, q, 10, **_kw))
+    run("chunk+rerank", lambda q: L._apply_rerank(q, L._do_sem_chunk(c, q, 10, **_kw)))
+    # 实验：社区做法是 50~200 候选再重排；只给 10 条时 cross-encoder 没有翻盘空间。
+    run("chunk+rerank50", lambda q: L._apply_rerank(q, L._do_sem_chunk(c, q, 50, **_kw), topn=50)[:10])
 
     def _hybrid(q):
         bm = L._do_search(c, q, 30)
