@@ -49,6 +49,25 @@ bash scripts/refresh.sh
 
 **为什么默认用 `hybrid`**：纯 `sem` 会被高相似度的英文大站占满（实测 18 语种查询，Top5 里 54/90 是 arXiv），`hybrid` 引入词面匹配后各地本地内容才浮上来（韩文查询能命中土耳其、印度、越南）。
 
+### 杀进程的铁律（2026-12-03 事故后写死）
+
+**永远不要用 `pkill -f` / `killall` 按名字模式杀进程。** 实测：`bash -c "pkill -f sleep"; echo $?` → **143**，父 shell 的命令行里含 `sleep`，被自己一起 SIGTERM。
+
+一律用 `scripts/safe.py`：
+
+```bash
+python3 scripts/safe.py ps [pattern]               # 先看（无参列全部）
+python3 scripts/safe.py killpid 1234               # 首选：按记录的 PID
+python3 scripts/safe.py killexe /opt/app/bin/srv   # 按 /proc/<pid>/exe 真实路径
+python3 scripts/safe.py kill <pattern> --dry-run   # 文本匹配：先 dry-run，核对后实杀
+```
+
+保护范围：自身 + 全部祖先、PID 1、同进程组、所有 `safe.*` 调用，以及系统关键名单（`s6-svscan` / `s6-supervise` / `rc.init` / **`sleep infinity`** / `containerd-shim` / `dockerd`）。`killexe` 命中 `/usr/bin` 等系统目录时默认只列清单，必须 `--force`。
+
+为什么 `sleep infinity` 也在名单里：本沙箱 PID 1 是 `s6-svscan`，`rc.init` 用 `top sleep infinity` 保活（实测 pid 80）。2026-12-03 误杀它 → 容器主进程退出 → 平台 502/504。**容器里最无害的 sleep 可能是命门。**
+
+自测：`python3 scripts/safe_selftest.py`（9 项，全绿才算过）。
+
 ---
 
 ## 当前能力（实测数字，不是宣传）
