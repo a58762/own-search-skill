@@ -106,6 +106,11 @@ def embed(texts, batch=16):
                 feed[nm] = np.zeros((n, 8, 0, 128), dtype=np.float32)
         res = _sess.run(None, feed)[0]
         mode = _env_pool() or ("pre" if pre else ("last" if any(k.startswith("past_key_values") for k in names) else "mean"))
+        # 2026-12-04 修：Harrier 的 ONNX 输出已是 (n, dim)，但 _pre_pooled() 按输出名判断
+        # 没识别出来，于是走 mode="last" 的 res[:, -1] → 1D → 归一化时 AxisError。
+        # 输出维度比输出名可靠：只要 res 是 2 维，就说明模型已自带 pooling。
+        if res.ndim == 2:
+            mode = "pre"
         if mode == "pre":
             v = res.astype("float32")             # 已是 (n, dim) 句向量
         elif mode == "last":
