@@ -42,7 +42,20 @@
 1. **块向量 npy/mmap 缓存**（warm 8.8s → 理论 0.1s）：需要往 fuse 盘写 130MB，而 fuse 的 `df` 容量是假数、写入速度不稳定，风险与收益不成比例。更关键的是**分层 ready 已经把首查从 10.2s 降到 4.5s**，用户感知问题已解决。
 2. **rerank 换多语种模型**：`bge-reranker-v2-m3` 约 2.3GB，沙箱带宽与空间都不适合；v1.22 已用 100 条 query 证明现有 reranker 是净负面，换成未验证的新模型属于"赌"，不是"优化"。
 
-### 五、数字
+### 五、一个自己引入又抓到的回归（记下来）
+
+分层 ready（v1.22）让 handle 可能在 warm 还没结束时就进来，此时 `self.conn` 是 warm 线程建
+的 sqlite 连接 → 跨线程 `ProgrammingError`。v1.22 的对抗测试没抓住它，因为测试跑在**旧 daemon** 上；
+重启后才暴露。
+
+修法：`run()` 按**线程 id** 校验连接归属（线程变了就重建；handle 全在唯一 worker 线程，只建一次）。
+并补断言 `adversarial F1`：杀掉 daemon → `--fast` 拉起（不等暖机）→ 立刻发 hybrid 查询，必须成功。
+对抗测试因此 9 → **10 项**。
+
+教训：**daemon 自身的 serve/handle/run 路径不在 local_search.py 的覆盖率里**，这块只能靠对抗测试守；
+涉及"重启后行为"的修复，必须重启后测，旧进程上的绿灯不算数。
+
+### 六、数字
 
 | 测试 | 结果 |
 |---|---|
@@ -50,7 +63,7 @@
 | `selftest.sh` | **187 / 187** |
 | `audit_data.py` | **17 / 17** |
 | `fuzz_pure.py 300` | **1804 次调用 0 崩溃** |
-| `adversarial_test.py` | **9 / 9** |
+| `adversarial_test.py` | **10 / 10**（新增 F1 重启竞态） |
 | `e2e_test.py` | 回归中 |
 
 ## v1.22（2026-12-03）覆盖率视角 + fuzz + 数据不变量；并用 100 条 query 否定了一个「优化」
