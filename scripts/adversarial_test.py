@@ -148,5 +148,24 @@ if "--skip-a" not in sys.argv:
         print("  → 复现：daemon 被半开连接卡死，重启恢复")
         restart_daemon()
 
+
+print("=== F 重启后立即查询（分层 ready 的 sqlite 跨线程回归）===")
+try:
+    subprocess.run([sys.executable, os.path.join(S, "safe.py"), "kill", "search_daemon.py"],
+                   capture_output=True, timeout=30)
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    # --fast：拉起后立刻返回，不等 chunk 暖机完成 —— 正好制造「doc ready 但 warm 未结束」的窗口
+    subprocess.run(["bash", os.path.join(S, "daemon_up.sh"), "--fast"],
+                   capture_output=True, timeout=30)
+    t0 = time.time()
+    r = json.loads(call(b'{"cmd":"hybrid","q":"linux","limit":3}\n', timeout=180))
+    chk("F1 重启后立即查询不跨线程报错", r.get("ok") is True,
+        f"{time.time()-t0:.1f}s {str(r.get('err'))[:70]}")
+except Exception as e:
+    chk("F1 重启后立即查询不跨线程报错", False, repr(e))
+
 print(f"---- {okn} passed / {badn} failed")
 sys.exit(0 if badn == 0 else 1)
