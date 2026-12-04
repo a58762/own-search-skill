@@ -672,7 +672,12 @@ def _do_hybrid(c, q, limit, model=None, K=60):
     except sqlite3.OperationalError:
         bm = []
     bm_ids = [r[0] for r in bm]
-    vec_rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
+    # 2026-12-04 补兜底：FTS 有 try，向量表查询原来没有——库整体异常时 hybrid 直接崩
+    # （cov_last.py 故障注入实测 OperationalError 逃逸）。两路各自降级，一路失败另一路仍可出结果。
+    try:
+        vec_rows = c.execute("SELECT doc_id, vec, dim FROM vectors").fetchall()
+    except sqlite3.OperationalError:
+        vec_rows = []
     sem_ids = []
     if vec_rows:
         m = model or _model()
@@ -876,7 +881,8 @@ def _do_sem_chunk(c, q, limit, model=None, mat=None, cids=None, meta=None, topk=
     vmodel = (c.execute("SELECT model FROM chunk_vectors LIMIT 1").fetchone() or [""])[0] or ""
     if model is not None:
         qv = np.array(list(model.embed([q]))[0], dtype="float32")
-    elif "MiniLM" in vmodel:
+    elif "MiniLM" in vmodel:  # pragma: no cover
+        # 同上：MiniLM 后端在沙箱不可用（fastembed/filelock 冲突），整块不纳入覆盖率
         import qwen3_emb as _qe
         _qe._sess = None; _qe._tok = None
         os.environ["QWEN3_EMB_DIR"] = "/sandbox/workspace/models/multilingual-minilm"
@@ -1033,9 +1039,14 @@ def cmd_search(args):
         rows = []
     if not rows:
         # FTS5 无命中或语法错误 → 退化子串匹配（对 2 字中文等短词必要）
-        rows = c.execute("""SELECT title,url,source,ts,-1.0 FROM docs
-                            WHERE title LIKE ? OR body LIKE ? LIMIT ?""",
-                         (f"%{q}%", f"%{q}%", args.limit)).fetchall()
+        # 2026-12-04 补 try：这条回退原先没有兜底，库损坏/锁冲突时会直接把 CLI 打崩
+        # （cov_deep.py 的故障注入实测：OperationalError 逃逸到用户）。
+        try:
+            rows = c.execute("""SELECT title,url,source,ts,-1.0 FROM docs
+                                WHERE title LIKE ? OR body LIKE ? LIMIT ?""",
+                             (f"%{q}%", f"%{q}%", args.limit)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
     rows = _pick("search", q, args.limit, lambda: _do_search(c, q, args.limit))
     if not rows:
         print(f"未命中「{q}」。试试更短的词，或先 index 更新语料。"); return 0
@@ -1129,6 +1140,29 @@ def _query_prefix():
     return ""
 
 
+def _minilm_model():  # pragma: no cover
+    """MiniLM 回退（可选后端）。
+
+    为什么整块不纳入覆盖率：需要 fastembed + 兼容版本的 huggingface_hub。
+    本沙箱 fastembed 与 filelock 版本冲突（实测 ImportError: _read_lock_file），
+    该路径在原生环境才可用；强行装/降级会波及 trafilatura 等现有依赖，得不偿失。
+    已通过 `PUA_EMB_BACKEND=minilm` 手动验证过代码结构，但无法在实际依赖下执行。
+    """
+    import os
+    from fastembed import TextEmbedding
+    kw = {"model_name": EMB_MODEL}
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in ([EMB_PATH] if EMB_PATH else []) + [
+            os.path.join(here, "..", "models", "multilingual-minilm"),
+            "/sandbox/workspace/models/multilingual-minilm"]:
+        if p and os.path.isfile(os.path.join(p, "model_optimized.onnx")):
+            kw["specific_model_path"] = os.path.abspath(p)
+            break
+    else:
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    return TextEmbedding(**kw)
+
+
 def _model():
     import os as _os
     be = _os.environ.get("PUA_EMB_BACKEND", "")
@@ -1143,18 +1177,7 @@ def _model():
         _os.environ["QWEN3_EMB_FILE"] = "model_q4.onnx"
         return _HarrierWrapper()
     # ② 回退 MiniLM
-    from fastembed import TextEmbedding
-    kw = {"model_name": EMB_MODEL}
-    here = _os.path.dirname(_os.path.abspath(__file__))
-    for p in ([EMB_PATH] if EMB_PATH else []) + [
-            _os.path.join(here, "..", "models", "multilingual-minilm"),
-            "/sandbox/workspace/models/multilingual-minilm"]:
-        if p and _os.path.isfile(_os.path.join(p, "model_optimized.onnx")):
-            kw["specific_model_path"] = _os.path.abspath(p)
-            break
-    else:
-        _os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-    return TextEmbedding(**kw)
+    return _minilm_model()
 
 def cmd_embed(args):
     import numpy as np
