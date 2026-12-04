@@ -220,10 +220,13 @@ class Server:
         return out
 
     def run(self, cmd, q, limit):
-        if self.conn is None:
-            # 必须在主线程建连：warm 线程的连接已随暖机结束关闭，跨线程用会抛
-            # "SQLite objects created in a thread can only be used in that same thread"
+        # 2026-12-04 修回归：分层 ready 让 handle 可能在 warm 还没结束时就进来，
+        # 此时 self.conn 是 warm 线程建的 → 跨线程抛 ProgrammingError。
+        # 按线程 id 校验：线程变了就重建（handle 全在唯一的 worker 线程，只建一次）。
+        _tid = threading.get_ident()
+        if self.conn is None or getattr(self, "_conn_tid", None) != _tid:
             self.conn = L.conn()
+            self._conn_tid = _tid
         c = self.conn
         if cmd == "search":
             return L._do_search(c, q, limit)
@@ -301,11 +304,8 @@ class Server:
         except Exception as e:
             print(f"[daemon] warm failed: {e}", flush=True)
         finally:
-            try:
-                if self.conn is not None:
-                    self.conn.close()
-            except Exception:
-                pass
+            # 不在这里 close：分层 ready 后 handle 可能已重建了自己的连接，
+            # close 会误关别人的。只置 None，warm 线程的连接交给 GC/进程退出释放。
             self.conn = None
             self.ready.set()
             self.chunk_ready.set()
